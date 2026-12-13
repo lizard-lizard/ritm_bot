@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import calendar
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
@@ -12,7 +13,7 @@ from pathlib import Path
 import re
 from typing import Any
 from aiogram import Bot
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from aiohttp import web
 
 from bot.config import Settings
@@ -26,6 +27,14 @@ from bot.services.analytics import (
 )
 from bot.services.freemium import PlanGuard, is_pro, pro_until_str
 from bot.services.notifications import esc, format_local_dt, safe_send_message
+from bot.services.qr_service import (
+    build_booking_links,
+    build_share_templates,
+    make_qr_matrix,
+    parse_booking_start_param,
+    render_qr_png,
+    render_qr_svg,
+)
 from bot.services.slots import (
     POPULAR_TIMEZONES,
     day_bounds_utc,
@@ -145,10 +154,11 @@ def create_web_app(
             response.headers["Cache-Control"] = (
                 "no-cache"
                 if settings.demo_mode
-                else "public, max-age=3600, stale-while-revalidate=86400"
+                else "public, max-age=0, must-revalidate"
             )
         accept_enc = request.headers.get("Accept-Encoding", "").lower()
-        if response.status == 200 and "gzip" in accept_enc:
+        ctype = (response.content_type or "").lower()
+        if response.status == 200 and "gzip" in accept_enc and ctype != "image/png":
             if (
                 path == "/"
                 or path.startswith("/api/")
@@ -170,6 +180,13 @@ def create_web_app(
             except Exception:
                 return ""
         return bot_username_cache["username"]
+
+    def _effective_webapp_base(request: web.Request) -> str:
+        if settings.webapp_url:
+            return settings.webapp_url.rstrip("/")
+        proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() or request.scheme or "http"
+        host = request.host
+        return f"{proto}://{host}" if host else ""
 
     async def _require_master(request: web.Request) -> tuple[WebUser, Master]:
         user = resolve_request_user(request, settings)
@@ -206,8 +223,17 @@ def create_web_app(
         client_masters = await repo.list_client_masters(user.tg_user_id)
 
         slug_param = (request.query.get("slug") or "").strip()
-        if not slug_param and user.start_param and user.start_param.startswith("m_"):
-            slug_param = user.start_param[2:]
+        service_id_param: int | None = None
+        raw_svc_q = (request.query.get("service_id") or "").strip()
+        if raw_svc_q.isdigit() and int(raw_svc_q) > 0:
+            service_id_param = int(raw_svc_q)
+
+        if user.start_param:
+            p_slug, p_svc_id = parse_booking_start_param(user.start_param)
+            if not slug_param and p_slug:
+                slug_param = p_slug
+            if service_id_param is None and p_svc_id is not None:
+                service_id_param = p_svc_id
 
         usage = None
         if master is not None:
@@ -229,6 +255,7 @@ def create_web_app(
                 "usage": usage,
                 "client_masters": [_serialize_master(m) for m in client_masters],
                 "target_slug": slug_param or None,
+                "target_service_id": service_id_param,
                 "demo_mode": settings.demo_mode,
                 "bot_username": bot_username,
                 "webapp_url": settings.webapp_url,
@@ -304,8 +331,11 @@ def create_web_app(
         upcoming_count = await repo.count_master_upcoming_appointments(master.id, now_dt)
         rating_avg, reviews_count = await repo.get_master_rating_summary(master.id)
         bot_username = await _get_bot_username()
-        bot_link = f"https://t.me/{bot_username}?start=m_{master.slug}" if bot_username else ""
-        web_link = f"{settings.webapp_url.rstrip('/')}/?slug={master.slug}" if settings.webapp_url else f"/?slug={master.slug}"
+        links = build_booking_links(
+            master.slug,
+            bot_username=bot_username,
+            webapp_url=_effective_webapp_base(request),
+        )
 
         return web.json_response(
             {
@@ -318,9 +348,182 @@ def create_web_app(
                 "month_revenue": basic.revenue,
                 "month_bookings": basic.total_bookings,
                 "usage": {k: {"current": v[0], "limit": v[1]} for k, v in raw_usage.items()},
-                "links": {"bot": bot_link, "webapp": web_link},
+                "links": links,
+                "qr_matrix": make_qr_matrix(links["primary"]),
             }
         )
+
+    async def api_master_links(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        services = await repo.list_services(master.id, active_only=True)
+        bot_username = await _get_bot_username()
+        webapp_base = _effective_webapp_base(request)
+        links = build_booking_links(master.slug, bot_username=bot_username, webapp_url=webapp_base)
+
+        svc_items = []
+        for svc in services:
+            s_links = build_booking_links(
+                master.slug,
+                bot_username=bot_username,
+                webapp_url=webapp_base,
+                service_id=svc.id,
+            )
+            svc_items.append(
+                {
+                    "id": svc.id,
+                    "name": svc.name,
+                    "price": svc.price,
+                    "duration_min": svc.duration_min,
+                    "links": s_links,
+                    "qr_matrices": {
+                        "bot": make_qr_matrix(s_links["bot"]) if s_links["bot"] else None,
+                        "webapp": make_qr_matrix(s_links["webapp"]),
+                    },
+                }
+            )
+
+        return web.json_response(
+            {
+                "master": _serialize_master(master),
+                "bot_username": bot_username,
+                "links": links,
+                "qr_matrices": {
+                    "bot": make_qr_matrix(links["bot"]) if links["bot"] else None,
+                    "webapp": make_qr_matrix(links["webapp"]),
+                },
+                "services": svc_items,
+                "templates": build_share_templates(master, url=links["primary"]),
+                "can_send_to_chat": bot is not None,
+                "show_branding": plan_guard.show_branding(master),
+            }
+        )
+
+    async def api_master_qr(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        fmt = (request.query.get("format") or "svg").strip().lower()
+        target = (request.query.get("target") or "").strip().lower()
+        style = (request.query.get("style") or "rounded").strip().lower()
+        brand = (request.query.get("brand") or "1").strip() != "0"
+        download = (request.query.get("download") or "0").strip() == "1"
+        raw_svc_id = (request.query.get("service_id") or "").strip()
+
+        svc_id: int | None = None
+        if raw_svc_id:
+            try:
+                svc_id = int(raw_svc_id)
+            except ValueError:
+                return _json_error("Некорректный ID услуги", status=400, code="BAD_REQUEST")
+            svc = await repo.get_service(svc_id, master.id)
+            if svc is None:
+                return _json_error("Услуга не найдена", status=404, code="NOT_FOUND")
+
+        bot_username = await _get_bot_username()
+        links = build_booking_links(
+            master.slug,
+            bot_username=bot_username,
+            webapp_url=_effective_webapp_base(request),
+            service_id=svc_id,
+        )
+        url = links["webapp"] if (target == "webapp" or not links["bot"]) else links["bot"]
+        suffix = f"_{svc_id}" if svc_id else ""
+        headers: dict[str, str] = {"Cache-Control": "private, max-age=300"}
+
+        if fmt == "png":
+            png_bytes = render_qr_png(url, scale=12, border=4)
+            if download:
+                headers["Content-Disposition"] = f'attachment; filename="ritm_qr_{master.slug}{suffix}.png"'
+            return web.Response(body=png_bytes, content_type="image/png", headers=headers)
+
+        svg_text = render_qr_svg(url, style=style, include_brand=brand)
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="ritm_qr_{master.slug}{suffix}.svg"'
+        return web.Response(text=svg_text, content_type="image/svg+xml", charset="utf-8", headers=headers)
+
+    async def api_master_slug_patch(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        body = await _parse_json(request)
+        raw_slug = str(body.get("slug") or "")
+        ok, err_msg, updated = await repo.update_master_slug(master.id, raw_slug)
+        if not ok or updated is None:
+            code = "SLUG_TAKEN" if "занят" in err_msg else "INVALID_SLUG"
+            return _json_error(err_msg, status=409 if code == "SLUG_TAKEN" else 400, code=code)
+        bot_username = await _get_bot_username()
+        links = build_booking_links(
+            updated.slug,
+            bot_username=bot_username,
+            webapp_url=_effective_webapp_base(request),
+        )
+        return web.json_response({"master": _serialize_master(updated), "links": links})
+
+    async def api_master_qr_send(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        body = await _parse_json(request)
+        target = str(body.get("target") or "").strip().lower()
+        raw_svc_id = body.get("service_id")
+
+        svc = None
+        if raw_svc_id is not None and raw_svc_id != "":
+            try:
+                svc_id = int(raw_svc_id)
+            except (TypeError, ValueError):
+                return _json_error("Некорректный ID услуги", status=400, code="BAD_REQUEST")
+            svc = await repo.get_service(svc_id, master.id)
+            if svc is None:
+                return _json_error("Услуга не найдена", status=404, code="NOT_FOUND")
+
+        bot_username = await _get_bot_username()
+        links = build_booking_links(
+            master.slug,
+            bot_username=bot_username,
+            webapp_url=_effective_webapp_base(request),
+            service_id=svc.id if svc else None,
+        )
+        url = links["webapp"] if (target == "webapp" or not links["bot"]) else links["bot"]
+
+        image_b64 = body.get("image_base64")
+        if isinstance(image_b64, str) and image_b64.strip():
+            raw_b64 = image_b64.strip()
+            if raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1] if "," in raw_b64 else ""
+            try:
+                png_bytes = base64.b64decode(raw_b64, validate=True)
+            except Exception:
+                return _json_error("Некорректный формат изображения PNG", status=400, code="BAD_IMAGE")
+            if len(png_bytes) > 2_000_000 or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                return _json_error("Изображение должно быть корректным PNG до 2 МБ", status=400, code="BAD_IMAGE")
+        else:
+            png_bytes = render_qr_png(url, scale=12, border=4)
+
+        if bot is None and settings.demo_mode:
+            return web.json_response(
+                {
+                    "sent": False,
+                    "simulated": True,
+                    "message": "В демо-режиме отправка в Telegram отключена — используйте скачивание PNG.",
+                }
+            )
+        if bot is None:
+            return _json_error("Бот не подключён для отправки сообщения", status=503)
+
+        title_line = (
+            f"QR-визитка для услуги «{esc(svc.name)}» ({svc.price} ₽)"
+            if svc is not None
+            else "QR-визитка для онлайн-записи"
+        )
+        caption = f"🪪 <b>{title_line}</b>\n\n<code>{esc(url)}</code>"
+        try:
+            await bot.send_photo(
+                chat_id=master.tg_user_id,
+                photo=BufferedInputFile(png_bytes, filename=f"ritm_qr_{master.slug}.png"),
+                caption=caption,
+            )
+        except Exception as exc:
+            logger.warning("Failed to send QR photo to master=%s: %s", master.tg_user_id, exc)
+            return _json_error(
+                "Не удалось отправить изображение в чат бота. Откройте диалог с ботом и повторите.",
+                status=502,
+            )
+        return web.json_response({"sent": True, "message": "QR-визитка отправлена в чат бота"})
 
     async def api_master_profile_patch(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
@@ -1753,6 +1956,10 @@ def create_web_app(
     app.router.add_get("/api/bootstrap", api_bootstrap)
     app.router.add_post("/api/master/onboard", api_onboard)
     app.router.add_get("/api/master/dashboard", api_master_dashboard)
+    app.router.add_get("/api/master/links", api_master_links)
+    app.router.add_get("/api/master/qr", api_master_qr)
+    app.router.add_patch("/api/master/slug", api_master_slug_patch)
+    app.router.add_post("/api/master/qr/send", api_master_qr_send)
     app.router.add_patch("/api/master/profile", api_master_profile_patch)
     app.router.add_post("/api/master/change-niche", api_master_change_niche)
     app.router.add_post("/api/master/archive", api_master_archive)

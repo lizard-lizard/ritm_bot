@@ -11,6 +11,7 @@ from bot.config import Settings
 from bot.db.models import NICHE_PRESETS
 from bot.db.repository import CRMRepository
 from bot.handlers.helpers import build_master_booking_link, render_client_master_card, render_master_dashboard
+from bot.services.qr_service import parse_booking_start_param
 from bot.keyboards.callbacks import NavCB
 from bot.keyboards.common_kb import cancel_fsm_kb, onboarding_niche_kb, welcome_kb
 from bot.services.freemium import PlanGuard
@@ -36,8 +37,8 @@ async def cmd_start(
     args = (command.args or "").strip()
 
     if args.startswith("m_"):
-        slug = args[2:].strip()
-        master = await repo.get_master_by_slug(slug)
+        slug, service_id = parse_booking_start_param(args)
+        master = await repo.get_master_by_slug(slug) if slug else None
         if master is None:
             await message.answer(
                 "😔 Мастер по этой ссылке не найден.\n"
@@ -57,6 +58,7 @@ async def cmd_start(
             repo=repo,
             plan_guard=plan_guard,
             settings=settings,
+            highlight_service_id=service_id,
         )
         return
 

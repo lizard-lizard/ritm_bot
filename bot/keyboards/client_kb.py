@@ -17,10 +17,13 @@ def client_master_card_kb(
     show_master_return: bool,
     webapp_url: str = "",
     master_slug: str = "",
+    service_id: int | None = None,
 ) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if webapp_url and master_slug:
         url = f"{webapp_url.rstrip('/')}/?slug={master_slug}"
+        if service_id:
+            url += f"&service_id={service_id}"
         kb.button(text="📱 Записаться в приложении", web_app=WebAppInfo(url=url))
     for svc in services:
         kb.button(

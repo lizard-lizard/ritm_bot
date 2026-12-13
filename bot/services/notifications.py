@@ -80,11 +80,18 @@ async def safe_edit_text(
     *,
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
-    """Edit message text, ignoring 'message is not modified' errors."""
+    """Edit message text, falling back to answer() when message has no editable text."""
+    if not message.text:
+        await message.answer(text, reply_markup=reply_markup)
+        return
     try:
         await message.edit_text(text, reply_markup=reply_markup)
     except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc).lower():
+        low = str(exc).lower()
+        if "message is not modified" in low:
+            return
+        if "there is no text in the message to edit" in low:
+            await message.answer(text, reply_markup=reply_markup)
             return
         raise
 

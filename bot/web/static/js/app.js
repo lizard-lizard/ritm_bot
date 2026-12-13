@@ -22,11 +22,18 @@ let role = "master"; // 'master' | 'client' | 'onboard'
 let masterTab = "bookings";
 let clientTab = "search";
 let activeSlug = null;
+let activeServiceId = null;
+let initialProfileSub = null;
 let renderSeq = 0;
 
 async function loadBootstrap(fresh = false) {
-  const urlSlug = new URLSearchParams(window.location.search).get("slug") || "";
-  const qs = urlSlug ? `?slug=${encodeURIComponent(urlSlug)}` : "";
+  const sp = new URLSearchParams(window.location.search);
+  const urlSlug = sp.get("slug") || "";
+  const urlServiceId = sp.get("service_id") || "";
+  const qsParams = new URLSearchParams();
+  if (urlSlug) qsParams.set("slug", urlSlug);
+  if (urlServiceId) qsParams.set("service_id", urlServiceId);
+  const qs = qsParams.toString() ? `?${qsParams.toString()}` : "";
   const data = await apiFetch(`/api/bootstrap${qs}`, fresh ? { fresh: true } : {});
   state.bootstrap = data;
   state.demoMode = data.demo_mode;
@@ -34,6 +41,9 @@ async function loadBootstrap(fresh = false) {
     activeSlug = data.target_slug;
   } else if (data.master && !activeSlug) {
     activeSlug = data.master.slug;
+  }
+  if (data.target_service_id) {
+    activeServiceId = data.target_service_id;
   }
   return data;
 }
@@ -275,12 +285,18 @@ async function renderApp() {
     state.onPaywall = openProSheet;
 
     if (role === "master") {
+      const subToPass = masterTab === "profile" ? initialProfileSub : null;
       await renderMasterTab(masterTab, view, {
         openProSheet,
         refreshBootstrap: () => loadBootstrap(true),
-        onPreviewAsClient: (slug) => {
+        initialProfileSub: subToPass,
+        onConsumeProfileSub: () => {
+          initialProfileSub = null;
+        },
+        onPreviewAsClient: (slug, serviceId = null) => {
           role = "client";
           activeSlug = slug;
+          activeServiceId = serviceId || null;
           clientTab = "book";
           renderApp();
         },
@@ -294,8 +310,13 @@ async function renderApp() {
     } else {
       await renderClientTab(clientTab, view, {
         targetSlug: activeSlug,
+        targetServiceId: activeServiceId,
+        onConsumeServiceId: () => {
+          activeServiceId = null;
+        },
         onSelectMaster: (slug) => {
           activeSlug = slug;
+          activeServiceId = null;
           clientTab = "book";
           renderApp();
         },
@@ -343,11 +364,17 @@ async function renderApp() {
 
 async function boot() {
   initTelegramSdk();
+  const sp = new URLSearchParams(window.location.search);
+  const requestedTab = sp.get("tab") || "";
   try {
     const b = await loadBootstrap();
     if (b.target_slug) {
       role = "client";
       clientTab = "book";
+    } else if (requestedTab === "links" && b.master) {
+      role = "master";
+      masterTab = "profile";
+      initialProfileSub = "links";
     } else if (b.master) {
       role = "master";
     } else if (b.archived_master) {

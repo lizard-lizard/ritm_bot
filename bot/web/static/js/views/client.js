@@ -23,13 +23,13 @@ const PHONE_STORAGE_KEY = "solo_crm_client_phone";
 export async function renderClientTab(
   tab,
   container,
-  { targetSlug, onSelectMaster, onSwitchTab, onBooked, onOpenMaster, onMasterRestored, onStartOnboarding }
+  { targetSlug, targetServiceId, onConsumeServiceId, onSelectMaster, onSwitchTab, onBooked, onOpenMaster, onMasterRestored, onStartOnboarding }
 ) {
   if (tab === "search") {
     return renderSearchSpecialists(container, { onSelectMaster });
   }
   if (tab === "book") {
-    return renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked });
+    return renderBookingFlow(container, { targetSlug, targetServiceId, onConsumeServiceId, onSwitchTab, onBooked });
   }
   if (tab === "profile") {
     return renderClientProfile(container, { onOpenMaster, onMasterRestored, onStartOnboarding });
@@ -221,7 +221,7 @@ async function openReviewsSheet(slug, masterName) {
   `);
 }
 
-async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked }) {
+async function renderBookingFlow(container, { targetSlug, targetServiceId, onConsumeServiceId, onSwitchTab, onBooked }) {
   let slug = targetSlug;
   if (!slug) {
     const my = await apiFetch("/api/client/bookings");
@@ -460,38 +460,10 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
 
     container.querySelectorAll("[data-svc]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        selectedSvc = services.find((x) => x.id === Number(btn.dataset.svc));
-        selectedDate = null;
-        availMap = {};
-        slotsList = [];
-        availLoading = true;
-        slotsLoading = false;
+        const svc = services.find((x) => x.id === Number(btn.dataset.svc));
+        if (!svc) return;
         haptic();
-        await draw();
-        try {
-          const res = await apiFetch(
-            `/api/public/master/${encodeURIComponent(m.slug)}/dates?service_id=${selectedSvc.id}&days=35`
-          );
-          availMap = {};
-          for (const item of res.dates || []) {
-            availMap[item.date] = item.slots_count;
-          }
-          availLoading = false;
-          if (res.dates?.length) {
-            selectedDate = res.dates[0].date;
-            calMonth = selectedDate.slice(0, 7);
-            slotsLoading = true;
-            await draw();
-            const sr = await apiFetch(
-              `/api/public/master/${encodeURIComponent(m.slug)}/slots?service_id=${selectedSvc.id}&date=${selectedDate}`
-            );
-            slotsList = sr.slots;
-          }
-        } finally {
-          availLoading = false;
-          slotsLoading = false;
-          await draw();
-        }
+        await selectServiceAndLoad(svc);
       });
     });
 
@@ -537,6 +509,49 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
 
     if (scrollSlots) {
       container.querySelector("#cl-slots-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  async function selectServiceAndLoad(svc) {
+    selectedSvc = svc;
+    selectedDate = null;
+    availMap = {};
+    slotsList = [];
+    availLoading = true;
+    slotsLoading = false;
+    await draw();
+    try {
+      const res = await apiFetch(
+        `/api/public/master/${encodeURIComponent(m.slug)}/dates?service_id=${selectedSvc.id}&days=35`
+      );
+      availMap = {};
+      for (const item of res.dates || []) {
+        availMap[item.date] = item.slots_count;
+      }
+      availLoading = false;
+      if (res.dates?.length) {
+        selectedDate = res.dates[0].date;
+        calMonth = selectedDate.slice(0, 7);
+        slotsLoading = true;
+        await draw();
+        const sr = await apiFetch(
+          `/api/public/master/${encodeURIComponent(m.slug)}/slots?service_id=${selectedSvc.id}&date=${selectedDate}`
+        );
+        slotsList = sr.slots;
+      }
+    } finally {
+      availLoading = false;
+      slotsLoading = false;
+      await draw();
+    }
+  }
+
+  if (targetServiceId) {
+    const preselected = services.find((x) => x.id === Number(targetServiceId));
+    onConsumeServiceId?.();
+    if (preselected) {
+      await selectServiceAndLoad(preselected);
+      return;
     }
   }
 

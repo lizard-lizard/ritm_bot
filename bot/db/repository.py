@@ -340,6 +340,29 @@ class CRMRepository:
             await self.conn.commit()
         return await self.get_master_by_id(master_id)
 
+    async def update_master_slug(self, master_id: int, raw_slug: str) -> tuple[bool, str, Master | None]:
+        """Validate and update master's unique booking slug."""
+        candidate = raw_slug.strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,31}", candidate):
+            return (
+                False,
+                "Короткий адрес должен быть длиной 3–32 символа: латиница, цифры, _ или - (начинается с буквы или цифры)",
+                None,
+            )
+        if "__s_" in candidate:
+            return False, "Адрес не может содержать служебную комбинацию __s_", None
+
+        cur = await self.conn.execute(
+            "SELECT id FROM masters WHERE slug = ? AND id != ?",
+            (candidate, master_id),
+        )
+        if await cur.fetchone() is not None:
+            return False, "Этот короткий адрес уже занят — выберите другой", None
+
+        await self.conn.execute("UPDATE masters SET slug = ? WHERE id = ?", (candidate, master_id))
+        await self.conn.commit()
+        return True, "", await self.get_master_by_id(master_id)
+
     async def update_master_settings(
         self,
         master_id: int,
@@ -372,6 +395,29 @@ class CRMRepository:
             await self.conn.execute(f"UPDATE masters SET {', '.join(fields)} WHERE id = ?", params)
             await self.conn.commit()
         return await self.get_master_by_id(master_id)
+
+    async def update_master_slug(self, master_id: int, raw_slug: str) -> tuple[bool, str, Master | None]:
+        """Validate and update master's unique booking slug."""
+        candidate = raw_slug.strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,31}", candidate):
+            return (
+                False,
+                "Короткий адрес должен быть длиной 3–32 символа: латиница, цифры, _ или - (начинается с буквы или цифры)",
+                None,
+            )
+        if "__s_" in candidate:
+            return False, "Адрес не может содержать служебную комбинацию __s_", None
+
+        cur = await self.conn.execute(
+            "SELECT id FROM masters WHERE slug = ? AND id != ?",
+            (candidate, master_id),
+        )
+        if await cur.fetchone() is not None:
+            return False, "Этот короткий адрес уже занят — выберите другой", None
+
+        await self.conn.execute("UPDATE masters SET slug = ? WHERE id = ?", (candidate, master_id))
+        await self.conn.commit()
+        return True, "", await self.get_master_by_id(master_id)
 
     async def update_master_plan(
         self,

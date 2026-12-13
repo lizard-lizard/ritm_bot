@@ -79,11 +79,13 @@ async def render_client_master_card(
     plan_guard: PlanGuard,
     settings: Settings | None = None,
     edit: bool = False,
+    highlight_service_id: int | None = None,
 ) -> None:
     """Render public booking card of a master for a client."""
     services = await repo.list_services(master.id, active_only=True)
     own_master = await repo.get_master_by_tg_id(viewer_tg_id)
     show_master_return = own_master is not None
+    highlighted = next((s for s in services if s.id == highlight_service_id), None) if highlight_service_id else None
 
     lines = [
         f"✨ <b>{esc(master.display_name)}</b>",
@@ -91,6 +93,11 @@ async def render_client_master_card(
     ]
     if master.bio:
         lines.append(f"\n{esc(master.bio)}")
+    if highlighted is not None:
+        lines.append(
+            f"\n💼 <b>Выбранная услуга:</b> {esc(highlighted.name)} — "
+            f"{highlighted.price} ₽ ({highlighted.duration_min} мин)"
+        )
     if services:
         lines.append("\n👇 <b>Выберите услугу для онлайн-записи:</b>")
     else:
@@ -106,6 +113,7 @@ async def render_client_master_card(
         show_master_return,
         webapp_url=settings.webapp_url if settings else "",
         master_slug=master.slug,
+        service_id=highlighted.id if highlighted else None,
     )
     if isinstance(target, CallbackQuery):
         assert target.message is not None
@@ -116,7 +124,8 @@ async def render_client_master_card(
         await target.answer(text, reply_markup=kb)
 
 
-async def build_master_booking_link(bot: Bot, master: Master) -> str:
-    """Build Telegram deep link for client self-booking."""
+async def build_master_booking_link(bot: Bot, master: Master, service_id: int | None = None) -> str:
+    """Build Telegram deep link for client self-booking (whole profile or specific service)."""
     me = await bot.get_me()
-    return f"https://t.me/{me.username}?start=m_{master.slug}"
+    start_arg = f"m_{master.slug}__s_{service_id}" if service_id else f"m_{master.slug}"
+    return f"https://t.me/{me.username}?start={start_arg}"
