@@ -108,6 +108,7 @@ async def cmd_cancel(
     state: FSMContext,
     repo: CRMRepository,
     plan_guard: PlanGuard,
+    settings: Settings,
 ) -> None:
     """Cancel any active FSM flow."""
     await state.clear()
@@ -115,7 +116,7 @@ async def cmd_cancel(
     master = await repo.get_master_by_tg_id(message.from_user.id)
     if master is not None:
         await message.answer("❌ Действие отменено.")
-        await render_master_dashboard(message, master=master, repo=repo, plan_guard=plan_guard)
+        await render_master_dashboard(message, master=master, repo=repo, plan_guard=plan_guard, settings=settings)
     else:
         await message.answer("❌ Действие отменено. Нажмите /start, чтобы начать заново.")
 

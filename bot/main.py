@@ -106,6 +106,10 @@ async def run_bot() -> None:
                 )
             )
             logger.info("Configured Telegram MenuButtonWebApp: %s", settings.webapp_url)
+        else:
+            logger.warning(
+                "WEBAPP_URL / RAILWAY_PUBLIC_DOMAIN не заданы — Mini App кнопки отключены (включите Generate Domain в Railway)"
+            )
 
         scheduler.start()
         logger.info("Ритм bot started")

@@ -74,6 +74,13 @@ async def test_static_assets_and_bootstrap(web_client: TestClient, monkeypatch) 
     monkeypatch.setenv("PORT", "9091")
     assert Settings(_env_file=None).webapp_port == 9091
 
+    monkeypatch.setenv("WEBAPP_URL", "")
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "ritm.up.railway.app")
+    assert Settings(_env_file=None).webapp_url == "https://ritm.up.railway.app"
+
+    monkeypatch.setenv("WEBAPP_URL", "ritm.up.railway.app/")
+    assert Settings(_env_file=None).webapp_url == "https://ritm.up.railway.app"
+
     r_health = await web_client.get("/health")
     assert r_health.status == 200
     assert (await r_health.json()) == {"status": "ok"}

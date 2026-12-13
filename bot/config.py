@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,9 +31,24 @@ class Settings(BaseSettings):
 
     # Telegram Mini App (Web App) server settings
     webapp_url: str = Field(default="", alias="WEBAPP_URL")
+    railway_public_domain: str = Field(default="", alias="RAILWAY_PUBLIC_DOMAIN")
     webapp_host: str = Field(default="0.0.0.0", alias="WEBAPP_HOST")
     webapp_port: int = Field(default=8080, validation_alias=AliasChoices("WEBAPP_PORT", "PORT"))
     demo_mode: bool = Field(default=False, alias="DEMO_MODE")
+
+    @model_validator(mode="after")
+    def _normalize_webapp_url(self) -> Settings:
+        url = self.webapp_url.strip()
+        if not url and self.railway_public_domain.strip():
+            url = self.railway_public_domain.strip()
+        if url:
+            url = url.rstrip("/")
+            if not url.startswith(("http://", "https://")):
+                url = f"https://{url}"
+            elif url.startswith("http://") and not url.startswith(("http://localhost", "http://127.0.0.1")):
+                url = "https://" + url[len("http://"):]
+        self.webapp_url = url
+        return self
 
     @field_validator(
         "pro_price_stars",
