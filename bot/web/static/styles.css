@@ -17,7 +17,7 @@
   --amber-soft: rgba(217, 119, 6, 0.1);
   --red: #dc2626;
   --red-soft: rgba(220, 38, 38, 0.1);
-  --bar-bg: rgba(242, 242, 247, 0.88);
+  --bar-bg: rgba(242, 242, 247, 0.97);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
@@ -41,7 +41,7 @@ body.theme-dark {
   --amber-soft: rgba(255, 159, 10, 0.18);
   --red: #ff453a;
   --red-soft: rgba(255, 69, 58, 0.18);
-  --bar-bg: rgba(28, 28, 30, 0.92);
+  --bar-bg: rgba(20, 20, 22, 0.97);
 }
 
 * {
@@ -59,6 +59,16 @@ body {
   font-size: 15px;
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
+  overscroll-behavior-y: contain;
+  touch-action: manipulation;
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
 }
 
 .tnum {
@@ -95,8 +105,6 @@ body {
   top: 0;
   z-index: 30;
   background: var(--bar-bg);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
   border-bottom: 0.5px solid var(--separator);
   padding: 10px 16px;
   display: flex;
@@ -326,6 +334,7 @@ body.theme-dark .seg-btn.active {
   border: 0.5px solid var(--separator);
   border-radius: 12px;
   padding: 12px 10px 10px;
+  contain: layout style;
 }
 
 .cal-head {
@@ -494,6 +503,7 @@ body.theme-dark .seg-btn.active {
   border-radius: 12px;
   overflow: hidden;
   border: 0.5px solid var(--separator);
+  contain: layout style;
 }
 
 .list-group + .list-group {
@@ -820,6 +830,7 @@ body.theme-dark .seg-btn.active {
   border: 0.5px solid var(--separator);
   border-radius: 12px;
   padding: 14px 16px;
+  contain: layout style;
 }
 
 .panel + .panel {
@@ -917,14 +928,13 @@ body.theme-dark .seg-btn.active {
 .tabbar {
   position: fixed;
   bottom: 0;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin: 0 auto;
   width: 100%;
   max-width: 430px;
   z-index: 40;
   background: var(--bar-bg);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
   border-top: 0.5px solid var(--separator);
   padding: 6px 8px calc(8px + var(--safe-bottom));
   display: flex;
@@ -972,16 +982,17 @@ body.theme-dark .seg-btn.active {
   border-radius: 16px 16px 0 0;
   padding: 8px 16px calc(22px + var(--safe-bottom));
   overflow-y: auto;
-  animation: sheetUp 0.18s ease-out;
+  overscroll-behavior-y: contain;
+  animation: sheetUp 0.12s cubic-bezier(0.2, 0.9, 0.3, 1);
 }
 
 @keyframes sheetUp {
   from {
-    transform: translateY(20px);
-    opacity: 0.8;
+    transform: translate3d(0, 14px, 0);
+    opacity: 0.85;
   }
   to {
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
     opacity: 1;
   }
 }
@@ -1146,6 +1157,7 @@ body.theme-dark .sheet-backdrop {
   border-radius: 12px;
   padding: 14px 16px;
   margin-bottom: 12px;
+  contain: layout style;
 }
 
 .profile-card-head {

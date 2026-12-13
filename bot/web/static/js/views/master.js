@@ -58,9 +58,14 @@ async function renderBookingsTab(container, { openProSheet }) {
   let calScale = "month"; // 'month' | 'week'
   let activeMonth = formatIsoLocal(new Date()).slice(0, 7);
   let selectedDate = null; // initialized from server's local today
+  let cal = null;
+  let loadedMonth = null;
 
-  async function draw() {
-    const cal = await apiFetch(`/api/master/calendar?month=${activeMonth}`);
+  async function draw(forceReload = false) {
+    if (!cal || activeMonth !== loadedMonth || forceReload) {
+      cal = await apiFetch(`/api/master/calendar?month=${activeMonth}`, forceReload ? { fresh: true } : {});
+      loadedMonth = activeMonth;
+    }
     if (!selectedDate) {
       selectedDate = cal.today;
     }
@@ -282,11 +287,11 @@ async function renderBookingsTab(container, { openProSheet }) {
     });
 
     container.querySelector("#btn-manual-book").addEventListener("click", () => {
-      openManualBookingSheet(null, () => draw(), selectedDate);
+      openManualBookingSheet(null, () => draw(true), selectedDate);
     });
 
     container.querySelector("#btn-add-on-day")?.addEventListener("click", () => {
-      openManualBookingSheet(null, () => draw(), selectedDate);
+      openManualBookingSheet(null, () => draw(true), selectedDate);
     });
 
     // Click appointment row
@@ -299,7 +304,7 @@ async function renderBookingsTab(container, { openProSheet }) {
           const hist = await apiFetch("/api/master/appointments?tab=history");
           appt = hist.appointments.find((x) => x.id === id);
         }
-        if (appt) openAppointmentSheet(appt, () => draw());
+        if (appt) openAppointmentSheet(appt, () => draw(true));
       });
     });
   }
@@ -1500,6 +1505,7 @@ async function renderProfileTab(
   { openProSheet, refreshBootstrap, onPreviewAsClient, onMasterArchived }
 ) {
   let sub = "card"; // 'card' | 'settings'
+  let dash = null;
 
   function usageRow(title, u) {
     if (!u.limit) {
@@ -1524,8 +1530,10 @@ async function renderProfileTab(
     `;
   }
 
-  async function draw() {
-    const dash = await apiFetch("/api/master/dashboard");
+  async function draw(forceReload = false) {
+    if (!dash || forceReload) {
+      dash = await apiFetch("/api/master/dashboard", forceReload ? { fresh: true } : {});
+    }
     const m = dash.master;
     const shareUrl = dash.links.bot || `${window.location.origin}/?slug=${m.slug}`;
     const timezones = state.bootstrap?.timezones || [];
@@ -1729,6 +1737,7 @@ async function renderProfileTab(
             method: "PATCH",
             body: { is_accepting_bookings: nextVal },
           });
+          dash.master.is_accepting_bookings = nextVal;
           haptic();
           const pill = container.querySelector("#pr-accept-pill");
           if (pill) {
@@ -1746,7 +1755,7 @@ async function renderProfileTab(
       container.querySelector("#pr-change-niche")?.addEventListener("click", () => {
         openChangeNicheSheet(m, upcomingCount, niches, async () => {
           await refreshBootstrap();
-          await draw();
+          await draw(true);
         });
       });
 
@@ -1773,7 +1782,7 @@ async function renderProfileTab(
           });
           toast("Визитка сохранена");
           await refreshBootstrap();
-          await draw();
+          await draw(true);
         } catch (err) {
           toast(err.message, true);
         }

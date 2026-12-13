@@ -103,6 +103,22 @@ export function copyText(text) {
   return Promise.resolve();
 }
 
+const GET_CACHE_TTL_MS = 15000;
+const apiCache = new Map();
+const inflightGets = new Map();
+
+export function invalidateApiCache(prefix = "") {
+  if (!prefix) {
+    apiCache.clear();
+    return;
+  }
+  for (const key of apiCache.keys()) {
+    const sep = key.indexOf(":");
+    const path = sep >= 0 ? key.slice(sep + 1) : key;
+    if (path.startsWith(prefix)) apiCache.delete(key);
+  }
+}
+
 export class ApiError extends Error {
   constructor(message, status, code) {
     super(message);
@@ -112,33 +128,67 @@ export class ApiError extends Error {
 }
 
 export async function apiFetch(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
-  if (options.body && !(options.body instanceof FormData)) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (tg?.initData) {
-    headers["X-Telegram-Init-Data"] = tg.initData;
-  } else {
-    headers["X-Demo-Role"] = state.demoRole;
-  }
+  const method = (options.method || "GET").toUpperCase();
+  const cacheKey = `${state.demoRole}:${path}`;
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-    body: options.body && typeof options.body !== "string" ? JSON.stringify(options.body) : options.body,
-  });
-
-  if (res.status === 204) return null;
-  const contentType = res.headers.get("content-type") || "";
-  const data = contentType.includes("application/json") ? await res.json() : await res.text();
-
-  if (!res.ok) {
-    const msg = data?.error || "Ошибка запроса";
-    const code = data?.code || "ERROR";
-    if (res.status === 402 && code === "LIMIT_REACHED" && typeof state.onPaywall === "function") {
-      state.onPaywall(msg);
+  if (method === "GET" && !options.fresh) {
+    const cached = apiCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < GET_CACHE_TTL_MS) {
+      return cached.data;
     }
-    throw new ApiError(msg, res.status, code);
+    const existing = inflightGets.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
   }
-  return data;
+
+  if (method !== "GET") {
+    apiCache.clear();
+  }
+
+  const run = async () => {
+    const headers = { ...(options.headers || {}) };
+    if (options.body && !(options.body instanceof FormData)) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (tg?.initData) {
+      headers["X-Telegram-Init-Data"] = tg.initData;
+    } else {
+      headers["X-Demo-Role"] = state.demoRole;
+    }
+
+    const res = await fetch(path, {
+      ...options,
+      method,
+      headers,
+      body: options.body && typeof options.body !== "string" ? JSON.stringify(options.body) : options.body,
+    });
+
+    if (res.status === 204) return null;
+    const contentType = res.headers.get("content-type") || "";
+    const data = contentType.includes("application/json") ? await res.json() : await res.text();
+
+    if (!res.ok) {
+      const msg = data?.error || "Ошибка запроса";
+      const code = data?.code || "ERROR";
+      if (res.status === 402 && code === "LIMIT_REACHED" && typeof state.onPaywall === "function") {
+        state.onPaywall(msg);
+      }
+      throw new ApiError(msg, res.status, code);
+    }
+
+    if (method === "GET") {
+      apiCache.set(cacheKey, { ts: Date.now(), data });
+    }
+    return data;
+  };
+
+  if (method === "GET") {
+    const promise = run().finally(() => {
+      inflightGets.delete(cacheKey);
+    });
+    inflightGets.set(cacheKey, promise);
+    return promise;
+  }
+  return run();
 }

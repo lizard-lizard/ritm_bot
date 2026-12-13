@@ -85,17 +85,26 @@ async def test_static_assets_and_bootstrap(web_client: TestClient, monkeypatch) 
     assert r_health.status == 200
     assert (await r_health.json()) == {"status": "ok"}
 
-    r_index = await web_client.get("/")
+    r_fav = await web_client.get("/favicon.ico")
+    assert r_fav.status == 204
+
+    r_index = await web_client.get("/", headers={"Accept-Encoding": "gzip"})
     assert r_index.status == 200
     assert "Ритм" in await r_index.text()
 
-    r_css = await web_client.get("/static/styles.css")
+    r_css = await web_client.get("/static/styles.css", headers={"Accept-Encoding": "gzip"})
     assert r_css.status == 200
 
-    r_js = await web_client.get("/static/js/app.js")
+    r_js = await web_client.get("/static/js/app.js", headers={"Accept-Encoding": "gzip"})
     assert r_js.status == 200
 
-    r_boot = await web_client.get("/api/bootstrap", headers={"X-Demo-Role": "master"})
+    r_master_js = await web_client.get("/static/js/views/master.js", headers={"Accept-Encoding": "gzip"})
+    assert r_master_js.status == 200
+
+    r_boot = await web_client.get(
+        "/api/bootstrap",
+        headers={"X-Demo-Role": "master", "Accept-Encoding": "gzip"},
+    )
     assert r_boot.status == 200
     data = await r_boot.json()
     assert data["demo_mode"] is True

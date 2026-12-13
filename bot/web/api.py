@@ -134,13 +134,29 @@ def create_web_app(
             logger.exception("Unhandled error in Mini App API")
             return _json_error("Внутренняя ошибка сервера", status=500, code="INTERNAL_ERROR")
 
-    app = web.Application(middlewares=[error_middleware])
-
-    async def _no_cache_static(request: web.Request, response: web.StreamResponse) -> None:
-        if request.path == "/" or request.path.startswith("/static/"):
+    @web.middleware
+    async def perf_middleware(request: web.Request, handler) -> web.StreamResponse:
+        response = await handler(request)
+        path = request.path
+        if path == "/":
             response.headers["Cache-Control"] = "no-cache"
+        elif path.startswith("/static/"):
+            response.headers["Cache-Control"] = (
+                "no-cache"
+                if settings.demo_mode
+                else "public, max-age=3600, stale-while-revalidate=86400"
+            )
+        accept_enc = request.headers.get("Accept-Encoding", "").lower()
+        if response.status == 200 and "gzip" in accept_enc:
+            if (
+                path == "/"
+                or path.startswith("/api/")
+                or path.endswith((".js", ".css", ".html", ".svg", ".json"))
+            ):
+                response.enable_compression(web.ContentCoding.gzip)
+        return response
 
-    app.on_response_prepare.append(_no_cache_static)
+    app = web.Application(middlewares=[error_middleware, perf_middleware])
     bot_username_cache: dict[str, str] = {"username": ""}
 
     async def _get_bot_username() -> str:
@@ -170,6 +186,9 @@ def create_web_app(
 
     async def index_page(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
+
+    async def favicon_empty(_request: web.Request) -> web.Response:
+        return web.Response(status=204)
 
     async def api_health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok"})
@@ -1656,6 +1675,7 @@ def create_web_app(
 
     # Register routes
     app.router.add_get("/", index_page)
+    app.router.add_get("/favicon.ico", favicon_empty)
     app.router.add_get("/health", api_health)
     app.router.add_static("/static", STATIC_DIR, show_index=False)
 

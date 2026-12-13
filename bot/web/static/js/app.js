@@ -22,11 +22,12 @@ let role = "master"; // 'master' | 'client' | 'onboard'
 let masterTab = "bookings";
 let clientTab = "search";
 let activeSlug = null;
+let renderSeq = 0;
 
-async function loadBootstrap() {
+async function loadBootstrap(fresh = false) {
   const urlSlug = new URLSearchParams(window.location.search).get("slug") || "";
   const qs = urlSlug ? `?slug=${encodeURIComponent(urlSlug)}` : "";
-  const data = await apiFetch(`/api/bootstrap${qs}`);
+  const data = await apiFetch(`/api/bootstrap${qs}`, fresh ? { fresh: true } : {});
   state.bootstrap = data;
   state.demoMode = data.demo_mode;
   if (data.target_slug) {
@@ -68,13 +69,14 @@ function renderTopbar() {
     btn.addEventListener("click", async () => {
       const nextRole = btn.dataset.role;
       state.demoRole = nextRole;
+      if (state.demoMode || !state.bootstrap) {
+        await loadBootstrap();
+      }
       if (nextRole === "master") {
-        await loadBootstrap();
-        role = state.bootstrap.master ? "master" : "onboard";
+        role = state.bootstrap?.master ? "master" : "onboard";
       } else {
-        await loadBootstrap();
         role = "client";
-        clientTab = state.bootstrap.target_slug ? "book" : "search";
+        clientTab = state.bootstrap?.target_slug ? "book" : "search";
       }
       renderApp();
     });
@@ -226,28 +228,39 @@ function renderOnboarding(main) {
 }
 
 async function renderApp() {
+  const seq = ++renderSeq;
   renderTopbar();
   renderTabbar();
   const main = document.getElementById("main");
+  const view = document.createElement("div");
+  let settled = false;
+  const spinTimer = setTimeout(() => {
+    if (!settled && seq === renderSeq) {
+      main.innerHTML = `<div class="loading-state"><div class="spinner"></div><p>Загружаем…</p></div>`;
+    }
+  }, 150);
 
   try {
     if (role === "onboard") {
-      renderOnboarding(main);
+      renderOnboarding(view);
+      settled = true;
+      clearTimeout(spinTimer);
+      if (seq === renderSeq) main.replaceChildren(view);
       return;
     }
 
     const openProSheet = (reason = "") =>
       openProModal(reason, async () => {
-        await loadBootstrap();
+        await loadBootstrap(true);
         renderApp();
       });
 
     state.onPaywall = openProSheet;
 
     if (role === "master") {
-      await renderMasterTab(masterTab, main, {
+      await renderMasterTab(masterTab, view, {
         openProSheet,
-        refreshBootstrap: loadBootstrap,
+        refreshBootstrap: () => loadBootstrap(true),
         onPreviewAsClient: (slug) => {
           role = "client";
           activeSlug = slug;
@@ -255,14 +268,14 @@ async function renderApp() {
           renderApp();
         },
         onMasterArchived: async () => {
-          await loadBootstrap();
+          await loadBootstrap(true);
           role = "client";
           clientTab = "profile";
           renderApp();
         },
       });
     } else {
-      await renderClientTab(clientTab, main, {
+      await renderClientTab(clientTab, view, {
         targetSlug: activeSlug,
         onSelectMaster: (slug) => {
           activeSlug = slug;
@@ -278,13 +291,15 @@ async function renderApp() {
           if (!state.bootstrap?.master && state.demoMode) {
             state.demoRole = "master";
           }
-          await loadBootstrap();
+          if (state.demoMode || !state.bootstrap) {
+            await loadBootstrap(true);
+          }
           role = state.bootstrap?.master ? "master" : "onboard";
           masterTab = "bookings";
           renderApp();
         },
         onMasterRestored: async () => {
-          await loadBootstrap();
+          await loadBootstrap(true);
           role = "master";
           masterTab = "profile";
           renderApp();
@@ -295,8 +310,17 @@ async function renderApp() {
         },
       });
     }
+    settled = true;
+    clearTimeout(spinTimer);
+    if (seq === renderSeq) {
+      main.replaceChildren(view);
+    }
   } catch (err) {
-    main.innerHTML = `<div class="empty-state">${esc(err.message || "Ошибка загрузки")}</div>`;
+    settled = true;
+    clearTimeout(spinTimer);
+    if (seq === renderSeq) {
+      main.innerHTML = `<div class="empty-state">${esc(err.message || "Ошибка загрузки")}</div>`;
+    }
   }
 }
 

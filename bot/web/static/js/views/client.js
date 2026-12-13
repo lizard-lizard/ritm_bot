@@ -294,6 +294,8 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
   let calMonth = todayIso.slice(0, 7);
   let availMap = {};
   let slotsList = [];
+  let availLoading = false;
+  let slotsLoading = false;
 
   async function draw(scrollSlots = false) {
     const cells = getMonthCells(calMonth);
@@ -342,7 +344,9 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
 
         <div class="group-label">Выберите дату</div>
         ${
-          Object.keys(availMap).length
+          availLoading
+            ? `<div class="empty-state">Загружаем доступные даты…</div>`
+            : Object.keys(availMap).length
             ? `
           <div class="cal-card">
             <div class="cal-head">
@@ -386,7 +390,9 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
           <div id="cl-slots-section">
             <div class="group-label">${esc(formatDateFullRu(selectedDate))}</div>
             ${
-              slotGroups.length
+              slotsLoading
+                ? `<div class="empty-state">Загружаем свободное время…</div>`
+                : slotGroups.length
                 ? slotGroups
                     .map(
                       (g) => `
@@ -456,24 +462,36 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
       btn.addEventListener("click", async () => {
         selectedSvc = services.find((x) => x.id === Number(btn.dataset.svc));
         selectedDate = null;
-        slotsList = [];
-        haptic();
-        const res = await apiFetch(
-          `/api/public/master/${encodeURIComponent(m.slug)}/dates?service_id=${selectedSvc.id}&days=35`
-        );
         availMap = {};
-        for (const item of res.dates || []) {
-          availMap[item.date] = item.slots_count;
-        }
-        if (res.dates?.length) {
-          selectedDate = res.dates[0].date;
-          calMonth = selectedDate.slice(0, 7);
-          const sr = await apiFetch(
-            `/api/public/master/${encodeURIComponent(m.slug)}/slots?service_id=${selectedSvc.id}&date=${selectedDate}`
-          );
-          slotsList = sr.slots;
-        }
+        slotsList = [];
+        availLoading = true;
+        slotsLoading = false;
+        haptic();
         await draw();
+        try {
+          const res = await apiFetch(
+            `/api/public/master/${encodeURIComponent(m.slug)}/dates?service_id=${selectedSvc.id}&days=35`
+          );
+          availMap = {};
+          for (const item of res.dates || []) {
+            availMap[item.date] = item.slots_count;
+          }
+          availLoading = false;
+          if (res.dates?.length) {
+            selectedDate = res.dates[0].date;
+            calMonth = selectedDate.slice(0, 7);
+            slotsLoading = true;
+            await draw();
+            const sr = await apiFetch(
+              `/api/public/master/${encodeURIComponent(m.slug)}/slots?service_id=${selectedSvc.id}&date=${selectedDate}`
+            );
+            slotsList = sr.slots;
+          }
+        } finally {
+          availLoading = false;
+          slotsLoading = false;
+          await draw();
+        }
       });
     });
 
@@ -493,12 +511,18 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
       btn.addEventListener("click", async () => {
         selectedDate = btn.dataset.dt;
         calMonth = selectedDate.slice(0, 7);
+        slotsLoading = true;
         haptic();
-        const sr = await apiFetch(
-          `/api/public/master/${encodeURIComponent(m.slug)}/slots?service_id=${selectedSvc.id}&date=${selectedDate}`
-        );
-        slotsList = sr.slots;
-        await draw(true);
+        await draw();
+        try {
+          const sr = await apiFetch(
+            `/api/public/master/${encodeURIComponent(m.slug)}/slots?service_id=${selectedSvc.id}&date=${selectedDate}`
+          );
+          slotsList = sr.slots;
+        } finally {
+          slotsLoading = false;
+          await draw(true);
+        }
       });
     });
 
