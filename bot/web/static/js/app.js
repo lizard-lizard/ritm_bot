@@ -1,5 +1,5 @@
 import { apiFetch, initTelegramSdk, state } from "./api.js";
-import { cleanNicheLabel, esc, icon, toast } from "./ui.js";
+import { cleanNicheLabel, esc, formatRub, icon, ritmMark, toast } from "./ui.js";
 import { openProModal, renderMasterTab } from "./views/master.js";
 import { renderClientTab } from "./views/client.js";
 
@@ -52,6 +52,7 @@ function renderTopbar() {
 
   topbar.innerHTML = `
     <div class="topbar-title-group">
+      ${role !== "master" || !b?.master ? `<span class="brand-mark-wrap">${ritmMark(22)}</span>` : ""}
       <div class="topbar-title">${esc(titleText)}</div>
       ${b?.demo_mode ? `<span class="demo-tag">Демо</span>` : ""}
     </div>
@@ -118,12 +119,22 @@ function renderOnboarding(main) {
   const archived = state.bootstrap?.archived_master;
   let chosenNiche = niches[0]?.key || "beauty";
 
+  function nicheSummary(n) {
+    const svcs = n.starter_services || [];
+    if (!svcs.length) return n.default_title || "";
+    const minP = Math.min(...svcs.map((s) => Number(s.price || 0)));
+    return `${svcs.length} стартовые услуги · от ${formatRub(minP)}`;
+  }
+
   main.innerHTML = `
-    <div style="margin-bottom:16px;">
-      <h1 class="page-title">Создайте кабинет</h1>
-      <p class="page-sub" style="margin-top:6px;">
-        Настроим услуги и график, чтобы клиенты могли записываться в Telegram.
-      </p>
+    <div class="onboard-hero">
+      <div class="onboard-hero-icon">${ritmMark(24)}</div>
+      <div style="min-width:0;">
+        <h1 class="page-title">Добро пожаловать в Ритм</h1>
+        <p class="page-sub" style="margin-top:4px;">
+          Настройте личную страницу записи, календарь и напоминания за 30 секунд.
+        </p>
+      </div>
     </div>
 
     ${
@@ -143,7 +154,7 @@ function renderOnboarding(main) {
         : ""
     }
 
-    <div class="group-label">Ваша сфера</div>
+    <div class="group-label">Выберите направление</div>
     <div class="list-group" id="ob-niches" style="margin-bottom:14px;">
       ${niches
         .map(
@@ -153,6 +164,7 @@ function renderOnboarding(main) {
           }">
           <div class="row-main">
             <div class="row-title">${esc(cleanNicheLabel(n.label))}</div>
+            <div class="row-sub tnum">${esc(nicheSummary(n))}</div>
           </div>
           <span class="ob-check" style="color:var(--tint); display:${n.key === chosenNiche ? "inline-flex" : "none"};">${icon("check", 16)}</span>
         </button>
@@ -169,16 +181,21 @@ function renderOnboarding(main) {
 
       <div class="field">
         <label>Специализация</label>
-        <input id="ob-title" class="input" placeholder="Например: Мастер маникюра или Репетитор" />
+        <input id="ob-title" class="input" placeholder="${esc(niches[0]?.default_title || "Мастер маникюра")}" />
       </div>
 
-      <button id="ob-submit" class="btn btn-primary btn-full">Создать кабинет</button>
+      <button id="ob-submit" class="btn btn-primary btn-full">Открыть кабинет</button>
     </div>
   `;
 
   main.querySelectorAll("[data-niche]").forEach((btn) => {
     btn.addEventListener("click", () => {
       chosenNiche = btn.dataset.niche;
+      const obj = niches.find((x) => x.key === chosenNiche);
+      const titleInput = main.querySelector("#ob-title");
+      if (obj && titleInput && !titleInput.value.trim()) {
+        titleInput.placeholder = obj.default_title || "";
+      }
       main.querySelectorAll("[data-niche]").forEach((b) => {
         const active = b.dataset.niche === chosenNiche;
         b.style.background = active ? "var(--tint-soft)" : "transparent";

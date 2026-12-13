@@ -433,6 +433,11 @@ body.theme-dark .seg-btn.active {
   place-items: center;
   font-size: 14px;
   font-weight: 500;
+  transition: transform 0.1s ease, background-color 0.12s ease;
+}
+
+.cal-cell:not(:disabled):active .cal-day-num {
+  transform: scale(0.9);
 }
 
 .cal-cell.is-today .cal-day-num {
@@ -460,10 +465,17 @@ body.theme-dark .seg-btn.active {
 .cal-cell.is-avail .cal-day-num {
   font-weight: 700;
   color: var(--ink);
+  background: var(--surface-muted);
 }
 
 .cal-cell.is-selected.is-avail .cal-day-num {
+  background: var(--primary-btn);
   color: var(--primary-btn-ink);
+}
+
+.cal-cell.is-selected.is-today.is-avail .cal-day-num {
+  background: var(--tint);
+  color: #ffffff;
 }
 
 .cal-dots {
@@ -717,10 +729,12 @@ body.theme-dark .seg-btn.active {
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
+  transition: transform 0.1s ease, opacity 0.1s ease;
 }
 
 .btn:active {
-  opacity: 0.82;
+  opacity: 0.85;
+  transform: scale(0.985);
 }
 
 .btn-primary {
@@ -916,12 +930,20 @@ body.theme-dark .seg-btn.active {
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
+  transition: transform 0.1s ease, background-color 0.12s ease, border-color 0.12s ease;
 }
 
 .slot-btn:hover,
 .slot-btn.active {
   border-color: var(--ink);
   background: var(--surface-muted);
+}
+
+.slot-btn:active {
+  transform: scale(0.97);
+  background: var(--primary-btn);
+  color: var(--primary-btn-ink);
+  border-color: var(--primary-btn);
 }
 
 /* Symmetrical Bottom Tab Bar */
@@ -980,6 +1002,7 @@ body.theme-dark .seg-btn.active {
   max-height: 88dvh;
   background: var(--surface);
   border-radius: 16px 16px 0 0;
+  border-top: 0.5px solid var(--separator);
   padding: 8px 16px calc(22px + var(--safe-bottom));
   overflow-y: auto;
   overscroll-behavior-y: contain;
@@ -1266,11 +1289,45 @@ body.theme-dark .notice-box {
   border-color: rgba(255, 159, 10, 0.34);
 }
 
+.brand-mark-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.brand-mark-svg {
+  display: block;
+}
+
+.onboard-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.onboard-hero-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 0.5px solid var(--separator);
+  display: grid;
+  place-items: center;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sheet,
   .spinner,
   .ios-switch,
-  .ios-switch::before {
+  .ios-switch::before,
+  .btn,
+  .slot-btn,
+  .cal-day-num {
     animation: none;
     transition: none;
   }

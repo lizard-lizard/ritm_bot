@@ -442,7 +442,7 @@ async function renderBookingFlow(container, { targetSlug, onSwitchTab, onBooked 
 
       ${
         m.show_branding
-          ? `<div class="muted" style="text-align:center; font-size:12px; margin-top:24px;">Онлайн-запись на Ритм</div>`
+          ? `<div class="muted" style="text-align:center; font-size:12px; margin-top:24px;">Онлайн-запись работает на Ритм</div>`
           : ""
       }
     `;

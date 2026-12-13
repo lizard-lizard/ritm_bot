@@ -60,6 +60,10 @@ export function icon(name, size = 16) {
   return `<svg class="inline-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 }
 
+export function ritmMark(size = 24) {
+  return `<svg class="brand-mark-svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="6" stroke="currentColor" stroke-width="1.6" stroke-opacity="0.22"/><path d="M4.5 13h3.2l2.1-5.2 3.1 8.4 2.2-5.4 1.6 2.2h2.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
 export const STATUS_META = {
   pending: { label: "Ожидает", cls: "pending" },
   confirmed: { label: "Подтверждена", cls: "confirmed" },

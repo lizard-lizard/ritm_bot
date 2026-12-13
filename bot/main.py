@@ -98,6 +98,29 @@ async def run_bot() -> None:
                 BotCommand(command="cancel", description="Отменить текущее действие"),
             ]
         )
+        try:
+            await bot.set_my_short_description(
+                short_description=(
+                    "Ритм — онлайн-запись 24/7 и личная мини-CRM в Telegram для мастеров, репетиторов и их клиентов."
+                )
+            )
+            await bot.set_my_description(
+                description=(
+                    "Ритм наводит порядок в расписании и записях прямо в Telegram — без таблиц, сайтов и лишних звонков.\n\n"
+                    "Специалистам:\n"
+                    "• Календарь, свободные окна и личная ссылка для записи\n"
+                    "• Карточки клиентов с историей визитов и выручкой\n"
+                    "• Автоматические напоминания клиентам до визита\n"
+                    "• Простая смена сферы или пауза без потери базы\n\n"
+                    "Клиентам:\n"
+                    "• Поиск мастера по направлению и отзывам\n"
+                    "• Запись за 30 секунд без паролей и звонков\n"
+                    "• Перенос и отмена в один клик\n\n"
+                    "Нажмите «Запустить», чтобы открыть приложение."
+                )
+            )
+        except Exception as exc:
+            logger.warning("Failed to update Telegram bot descriptions: %s", exc)
         if settings.webapp_url.startswith("https://"):
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
