@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Ритм — Запись и CRM для мастеров</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    (function () {
+      var mode = "auto";
+      try {
+        mode = localStorage.getItem("solo_crm_theme") || "auto";
+      } catch (e) {}
+      var isDark = false;
+      if (mode === "dark") {
+        isDark = true;
+      } else if (mode === "light") {
+        isDark = false;
+      } else {
+        var tgScheme = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.colorScheme;
+        if (tgScheme === "dark" || tgScheme === "light") {
+          isDark = tgScheme === "dark";
+        } else if (window.matchMedia) {
+          isDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        }
+      }
+      if (isDark) {
+        document.documentElement.classList.add("theme-dark");
+      }
+      document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+    })();
+  </script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header id="topbar" class="topbar"></header>
+    <main id="main" class="main-content">
+      <div class="loading-state">
+        <div class="spinner"></div>
+        <p>Загружаем данные…</p>
+      </div>
+    </main>
+    <nav id="tabbar" class="tabbar hidden"></nav>
+  </div>
+
+  <div id="sheet-backdrop" class="sheet-backdrop hidden">
+    <div id="sheet" class="sheet" role="dialog" aria-modal="true">
+      <div class="sheet-handle"></div>
+      <div id="sheet-body" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

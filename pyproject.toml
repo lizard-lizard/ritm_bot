@@ -1,0 +1,23 @@
+[project]
+name = "ritm-bot"
+version = "0.1.0"
+description = "Мультитенантный Freemium Telegram-бот CRM и онлайн-запись для частных мастеров и репетиторов"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiogram>=3.15.0,<4.0",
+    "aiosqlite>=0.20.0",
+    "pydantic-settings>=2.6.0",
+    "tzdata>=2024.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]

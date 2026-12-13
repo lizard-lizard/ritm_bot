@@ -1,0 +1,1715 @@
+"""REST API and static file server for the Solo-CRM Telegram Mini App."""
+
+from __future__ import annotations
+
+import asyncio
+import calendar
+from dataclasses import asdict
+from datetime import date, datetime, timedelta, timezone
+import logging
+from pathlib import Path
+import re
+from typing import Any
+from aiogram import Bot
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
+from aiohttp import web
+
+from bot.config import Settings
+from bot.db.models import NICHE_PRESETS, WEEKDAY_NAMES_SHORT, AppointmentDetail, Master
+from bot.db.repository import CRMRepository, ReviewAlreadyExistsError, SlotConflictError, parse_utc, utc_now
+from bot.services.analytics import (
+    export_appointments_csv,
+    export_clients_csv,
+    get_basic_stats,
+    get_pro_stats,
+)
+from bot.services.freemium import PlanGuard, is_pro, pro_until_str
+from bot.services.notifications import esc, format_local_dt, safe_send_message
+from bot.services.slots import (
+    POPULAR_TIMEZONES,
+    day_bounds_utc,
+    get_available_dates,
+    get_available_slots,
+    get_zone,
+    local_to_utc,
+    utc_to_local,
+)
+from bot.web.auth import AuthError, WebUser, resolve_request_user
+
+logger = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _json_error(message: str, status: int = 400, code: str = "BAD_REQUEST") -> web.Response:
+    return web.json_response({"error": message, "code": code}, status=status)
+
+
+def _serialize_master(m: Master) -> dict[str, Any]:
+    now_dt = utc_now()
+    return {
+        "id": m.id,
+        "tg_user_id": m.tg_user_id,
+        "slug": m.slug,
+        "display_name": m.display_name,
+        "business_title": m.business_title,
+        "niche": m.niche,
+        "bio": m.bio,
+        "timezone": m.timezone,
+        "slot_step_min": m.slot_step_min,
+        "buffer_min": m.buffer_min,
+        "auto_confirm": m.auto_confirm,
+        "cancel_limit_hours": m.cancel_limit_hours,
+        "plan": m.plan,
+        "is_pro": is_pro(m, now_dt),
+        "pro_until": m.pro_until,
+        "pro_until_label": pro_until_str(m),
+        "trial_used": m.trial_used,
+        "morning_digest_hour": m.morning_digest_hour,
+        "is_accepting_bookings": m.is_accepting_bookings,
+        "is_archived": m.is_archived,
+        "archived_at": m.archived_at,
+    }
+
+
+def _serialize_appointment(detail: AppointmentDetail) -> dict[str, Any]:
+    a = detail.appointment
+    local_dt = utc_to_local(a.start_utc, detail.master_timezone)
+    return {
+        "id": a.id,
+        "master_id": a.master_id,
+        "client_id": a.client_id,
+        "service_id": a.service_id,
+        "service_name": a.service_name,
+        "price": a.price,
+        "duration_min": a.duration_min,
+        "start_utc": a.start_utc,
+        "end_utc": a.end_utc,
+        "local_date": local_dt.date().isoformat(),
+        "local_time": local_dt.strftime("%H:%M"),
+        "local_label": format_local_dt(a.start_utc, detail.master_timezone),
+        "status": a.status,
+        "payment_method": a.payment_method,
+        "paid_amount": a.paid_amount,
+        "client_comment": a.client_comment,
+        "master_note": a.master_note,
+        "client_name": detail.client_name,
+        "client_phone": detail.client_phone,
+        "client_tg_username": detail.client_tg_username,
+        "client_tg_user_id": detail.client_tg_user_id,
+        "master_name": detail.master_name,
+        "master_business_title": detail.master_business_title,
+        "master_slug": detail.master_slug,
+        "master_timezone": detail.master_timezone,
+    }
+
+
+async def _parse_json(request: web.Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def create_web_app(
+    *,
+    repo: CRMRepository,
+    settings: Settings,
+    plan_guard: PlanGuard,
+    bot: Bot | None = None,
+) -> web.Application:
+    """Build aiohttp.web.Application serving both Mini App static UI and JSON API."""
+
+    @web.middleware
+    async def error_middleware(request: web.Request, handler):
+        try:
+            return await handler(request)
+        except AuthError as exc:
+            return _json_error(str(exc), status=401, code="UNAUTHORIZED")
+        except web.HTTPException:
+            raise
+        except Exception:
+            logger.exception("Unhandled error in Mini App API")
+            return _json_error("Внутренняя ошибка сервера", status=500, code="INTERNAL_ERROR")
+
+    app = web.Application(middlewares=[error_middleware])
+
+    async def _no_cache_static(request: web.Request, response: web.StreamResponse) -> None:
+        if request.path == "/" or request.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+
+    app.on_response_prepare.append(_no_cache_static)
+    bot_username_cache: dict[str, str] = {"username": ""}
+
+    async def _get_bot_username() -> str:
+        if bot is None:
+            return ""
+        if not bot_username_cache["username"]:
+            try:
+                me = await bot.get_me()
+                bot_username_cache["username"] = me.username or ""
+            except Exception:
+                return ""
+        return bot_username_cache["username"]
+
+    async def _require_master(request: web.Request) -> tuple[WebUser, Master]:
+        user = resolve_request_user(request, settings)
+        master = await repo.get_master_by_tg_id(user.tg_user_id)
+        if master is None:
+            raise web.HTTPNotFound(
+                text='{"error":"Профиль мастера не найден","code":"MASTER_NOT_FOUND"}',
+                content_type="application/json",
+            )
+        return user, master
+
+    # ------------------------------------------------------------------
+    # Static UI
+    # ------------------------------------------------------------------
+
+    async def index_page(_request: web.Request) -> web.FileResponse:
+        return web.FileResponse(STATIC_DIR / "index.html")
+
+    # ------------------------------------------------------------------
+    # Bootstrap & Onboarding
+    # ------------------------------------------------------------------
+
+    async def api_bootstrap(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        raw_master = await repo.get_master_by_tg_id(user.tg_user_id, include_archived=True)
+        master = raw_master if (raw_master is not None and not raw_master.is_archived) else None
+        archived_master = raw_master if (raw_master is not None and raw_master.is_archived) else None
+        client_masters = await repo.list_client_masters(user.tg_user_id)
+
+        slug_param = (request.query.get("slug") or "").strip()
+        if not slug_param and user.start_param and user.start_param.startswith("m_"):
+            slug_param = user.start_param[2:]
+
+        usage = None
+        if master is not None:
+            raw_usage = await plan_guard.get_usage_summary(master)
+            usage = {
+                k: {"current": v[0], "limit": v[1]} for k, v in raw_usage.items()
+            }
+
+        bot_username = await _get_bot_username()
+        return web.json_response(
+            {
+                "user": {
+                    "tg_user_id": user.tg_user_id,
+                    "full_name": user.full_name,
+                    "username": user.username,
+                },
+                "master": _serialize_master(master) if master else None,
+                "archived_master": _serialize_master(archived_master) if archived_master else None,
+                "usage": usage,
+                "client_masters": [_serialize_master(m) for m in client_masters],
+                "target_slug": slug_param or None,
+                "demo_mode": settings.demo_mode,
+                "bot_username": bot_username,
+                "webapp_url": settings.webapp_url,
+                "timezones": [{"id": tz_id, "label": lbl} for tz_id, lbl in POPULAR_TIMEZONES],
+                "niches": [
+                    {
+                        "key": p.key,
+                        "label": p.label,
+                        "default_title": p.default_title,
+                        "default_bio": p.default_bio,
+                        "starter_services": [
+                            {"name": s.name, "duration_min": s.duration_min, "price": s.price}
+                            for s in p.starter_services
+                        ],
+                    }
+                    for p in NICHE_PRESETS.values()
+                ],
+                "pro_config": {
+                    "price_stars": settings.pro_price_stars,
+                    "price_rub": settings.pro_price_rub,
+                    "duration_days": settings.pro_duration_days,
+                    "trial_days": settings.trial_days,
+                },
+            }
+        )
+
+    async def api_onboard(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        body = await _parse_json(request)
+        niche = str(body.get("niche") or "other")
+        if niche not in NICHE_PRESETS:
+            niche = "other"
+        display_name = str(body.get("display_name") or user.full_name).strip()[:60]
+        if len(display_name) < 2:
+            return _json_error("Имя должно содержать минимум 2 символа")
+        business_title = str(body.get("business_title") or "").strip()[:80]
+        bio = str(body.get("bio") or "").strip()[:400]
+        tz_name = str(body.get("timezone") or "Europe/Moscow").strip()
+
+        master = await repo.create_master(
+            tg_user_id=user.tg_user_id,
+            display_name=display_name,
+            business_title=business_title,
+            niche=niche,
+            bio=bio,
+            timezone_name=tz_name,
+            add_starter_services=True,
+        )
+        return web.json_response({"master": _serialize_master(master)}, status=201)
+
+    # ------------------------------------------------------------------
+    # Master Dashboard & Profile
+    # ------------------------------------------------------------------
+
+    async def api_master_dashboard(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        now_dt = utc_now()
+        local_today = now_dt.astimezone(get_zone(master.timezone)).date()
+        day_start, day_end = day_bounds_utc(local_today, master.timezone)
+        today_appts = await repo.list_master_appointments(
+            master.id,
+            start_from_utc=day_start,
+            start_to_utc=day_end,
+            statuses=("pending", "confirmed", "completed"),
+        )
+        pending_appts = await repo.list_master_appointments(
+            master.id,
+            start_from_utc=now_dt - timedelta(days=1),
+            statuses=("pending",),
+        )
+        raw_usage = await plan_guard.get_usage_summary(master, now_dt)
+        basic = await get_basic_stats(repo, master, now_dt)
+        upcoming_count = await repo.count_master_upcoming_appointments(master.id, now_dt)
+        rating_avg, reviews_count = await repo.get_master_rating_summary(master.id)
+        bot_username = await _get_bot_username()
+        bot_link = f"https://t.me/{bot_username}?start=m_{master.slug}" if bot_username else ""
+        web_link = f"{settings.webapp_url.rstrip('/')}/?slug={master.slug}" if settings.webapp_url else f"/?slug={master.slug}"
+
+        return web.json_response(
+            {
+                "master": _serialize_master(master),
+                "today_count": len(today_appts),
+                "pending_count": len(pending_appts),
+                "upcoming_count": upcoming_count,
+                "rating_avg": rating_avg,
+                "reviews_count": reviews_count,
+                "month_revenue": basic.revenue,
+                "month_bookings": basic.total_bookings,
+                "usage": {k: {"current": v[0], "limit": v[1]} for k, v in raw_usage.items()},
+                "links": {"bot": bot_link, "webapp": web_link},
+            }
+        )
+
+    async def api_master_profile_patch(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        body = await _parse_json(request)
+
+        display_name = body.get("display_name")
+        business_title = body.get("business_title")
+        bio = body.get("bio")
+        tz_name = body.get("timezone")
+        if any(v is not None for v in (display_name, business_title, bio, tz_name)):
+            master = await repo.update_master_profile(
+                master.id,
+                display_name=str(display_name)[:60] if display_name is not None else None,
+                business_title=str(business_title)[:80] if business_title is not None else None,
+                bio=str(bio)[:400] if bio is not None else None,
+                timezone_name=str(tz_name) if tz_name is not None else None,
+            ) or master
+
+        slot_step = body.get("slot_step_min")
+        buffer_min = body.get("buffer_min")
+        auto_confirm = body.get("auto_confirm")
+        cancel_limit = body.get("cancel_limit_hours")
+        digest_hour = body.get("morning_digest_hour")
+        if any(v is not None for v in (slot_step, buffer_min, auto_confirm, cancel_limit, digest_hour)):
+            try:
+                step_val = int(slot_step) if slot_step is not None else None
+                buf_val = int(buffer_min) if buffer_min is not None else None
+                can_val = int(cancel_limit) if cancel_limit is not None else None
+                dig_val = int(digest_hour) if digest_hour is not None else None
+            except (TypeError, ValueError):
+                return _json_error("Некорректные числовые параметры настроек")
+            if step_val is not None and not (5 <= step_val <= 120):
+                return _json_error("Шаг слотов должен быть от 5 до 120 минут")
+            if buf_val is not None and not (0 <= buf_val <= 120):
+                return _json_error("Перерыв должен быть от 0 до 120 минут")
+            if can_val is not None and not (0 <= can_val <= 72):
+                return _json_error("Лимит отмены должен быть от 0 до 72 часов")
+            if dig_val is not None and not (0 <= dig_val <= 23):
+                return _json_error("Час утренней сводки должен быть от 0 до 23")
+            master = await repo.update_master_settings(
+                master.id,
+                slot_step_min=step_val,
+                buffer_min=buf_val,
+                auto_confirm=bool(auto_confirm) if auto_confirm is not None else None,
+                cancel_limit_hours=can_val,
+                morning_digest_hour=dig_val,
+            ) or master
+
+        if "is_accepting_bookings" in body:
+            master = await repo.set_master_accepting_bookings(
+                master.id, bool(body["is_accepting_bookings"])
+            ) or master
+
+        return web.json_response({"master": _serialize_master(master)})
+
+    async def api_master_change_niche(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        body = await _parse_json(request)
+        niche = str(body.get("niche") or "").strip()
+        if niche not in NICHE_PRESETS:
+            return _json_error("Выберите корректную сферу деятельности")
+
+        raw_title = body.get("business_title")
+        business_title: str | None = None
+        if raw_title is not None:
+            business_title = str(raw_title).strip()[:80]
+            if len(business_title) < 2:
+                return _json_error("Специализация должна содержать минимум 2 символа")
+
+        raw_bio = body.get("bio")
+        bio: str | None = str(raw_bio).strip()[:400] if raw_bio is not None else None
+        replace_services = bool(body.get("replace_services"))
+
+        updated = await repo.change_master_niche(
+            master.id,
+            niche=niche,
+            business_title=business_title,
+            bio=bio,
+            replace_services=replace_services,
+        )
+        assert updated is not None
+        services = await repo.list_services(updated.id, active_only=True)
+        return web.json_response(
+            {
+                "master": _serialize_master(updated),
+                "services": [asdict(s) for s in services],
+            }
+        )
+
+    async def api_master_archive(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        body = await _parse_json(request)
+        cancel_upcoming = bool(body.get("cancel_upcoming"))
+        archived, cancelled = await repo.archive_master(master.id, cancel_upcoming=cancel_upcoming)
+        assert archived is not None
+
+        if bot and cancelled:
+            for detail in cancelled:
+                if not detail.client_tg_user_id:
+                    continue
+                dt_str = format_local_dt(detail.appointment.start_utc, detail.master_timezone)
+                await safe_send_message(
+                    bot,
+                    detail.client_tg_user_id,
+                    f"🚫 <b>Запись отменена</b>\n\n"
+                    f"👩‍💼 {esc(detail.master_name)} временно закрыл(а) кабинет специалиста.\n"
+                    f"💼 {esc(detail.appointment.service_name)} · {dt_str}",
+                )
+
+        return web.json_response(
+            {
+                "archived": True,
+                "cancelled_count": len(cancelled),
+                "archived_master": _serialize_master(archived),
+            }
+        )
+
+    async def api_master_restore(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        body = await _parse_json(request)
+        niche = str(body.get("niche") or "").strip() or None
+        if niche is not None and niche not in NICHE_PRESETS:
+            return _json_error("Выберите корректную сферу деятельности")
+
+        raw_title = body.get("business_title")
+        business_title: str | None = None
+        if raw_title is not None:
+            business_title = str(raw_title).strip()[:80]
+            if len(business_title) < 2:
+                return _json_error("Специализация должна содержать минимум 2 символа")
+
+        raw_bio = body.get("bio")
+        bio: str | None = str(raw_bio).strip()[:400] if raw_bio is not None else None
+        replace_services = bool(body.get("replace_services"))
+
+        restored = await repo.restore_master(
+            user.tg_user_id,
+            niche=niche,
+            business_title=business_title,
+            bio=bio,
+            replace_services=replace_services,
+        )
+        if restored is None:
+            return _json_error("Архивный кабинет специалиста не найден", status=404, code="NOT_FOUND")
+        return web.json_response({"master": _serialize_master(restored)})
+
+    # ------------------------------------------------------------------
+    # Services CRUD
+    # ------------------------------------------------------------------
+
+    async def api_services_list(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        services = await repo.list_services(master.id)
+        return web.json_response({"services": [asdict(s) for s in services]})
+
+    async def api_services_create(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        gate = await plan_guard.can_add_service(master)
+        if not gate.allowed:
+            return _json_error(gate.reason, status=402, code="LIMIT_REACHED")
+
+        body = await _parse_json(request)
+        name = str(body.get("name") or "").strip()
+        if len(name) < 2 or len(name) > 80:
+            return _json_error("Название услуги должно быть от 2 до 80 символов")
+        try:
+            duration_min = int(body.get("duration_min", 60))
+            price = int(body.get("price", 0))
+        except (TypeError, ValueError):
+            return _json_error("Неверная длительность или цена")
+        if not (10 <= duration_min <= 600) or price < 0:
+            return _json_error("Длительность от 10 до 600 мин, цена >= 0")
+
+        svc = await repo.create_service(
+            master.id,
+            name=name,
+            duration_min=duration_min,
+            price=price,
+            description=str(body.get("description") or "")[:300],
+        )
+        return web.json_response({"service": asdict(svc)}, status=201)
+
+    async def api_services_patch(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        svc_id = int(request.match_info["id"])
+        svc = await repo.get_service(svc_id, master.id)
+        if svc is None:
+            return _json_error("Услуга не найдена", status=404, code="NOT_FOUND")
+        body = await _parse_json(request)
+
+        if "is_active" in body and bool(body["is_active"]) != svc.is_active:
+            if bool(body["is_active"]):
+                gate = await plan_guard.can_add_service(master)
+                if not gate.allowed:
+                    return _json_error(gate.reason, status=402, code="LIMIT_REACHED")
+            svc = await repo.toggle_service(svc.id, master.id) or svc
+
+        name = str(body["name"]).strip() if "name" in body else None
+        if name is not None and (len(name) < 2 or len(name) > 80):
+            return _json_error("Название услуги должно быть от 2 до 80 символов")
+        try:
+            duration = int(body["duration_min"]) if "duration_min" in body else None
+            price = int(body["price"]) if "price" in body else None
+        except (TypeError, ValueError):
+            return _json_error("Неверная длительность или цена")
+        if duration is not None and not (10 <= duration <= 600):
+            return _json_error("Длительность должна быть от 10 до 600 минут")
+        if price is not None and price < 0:
+            return _json_error("Цена не может быть отрицательной")
+        desc = str(body["description"])[:300] if "description" in body else None
+        if any(v is not None for v in (name, duration, price, desc)):
+            svc = await repo.update_service(
+                svc.id,
+                master.id,
+                name=name,
+                duration_min=duration,
+                price=price,
+                description=desc,
+            ) or svc
+        return web.json_response({"service": asdict(svc)})
+
+    async def api_services_delete(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        svc_id = int(request.match_info["id"])
+        deleted = await repo.delete_service(svc_id, master.id)
+        return web.json_response({"deleted": deleted})
+
+    # ------------------------------------------------------------------
+    # Schedule & Blocks
+    # ------------------------------------------------------------------
+
+    async def api_schedule_get(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        hours = await repo.get_working_hours(master.id)
+        blocks = await repo.list_blocked_slots(master.id)
+        return web.json_response(
+            {
+                "working_hours": [asdict(w) for w in hours],
+                "blocked_slots": [asdict(b) for b in blocks],
+            }
+        )
+
+    async def api_schedule_put(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        weekday = int(request.match_info["weekday"])
+        if not (0 <= weekday <= 6):
+            return _json_error("weekday должен быть от 0 до 6")
+        body = await _parse_json(request)
+        is_working = bool(body.get("is_working", True))
+        start_time = str(body.get("start_time") or "10:00")
+        end_time = str(body.get("end_time") or "20:00")
+        break_start = body.get("break_start") or None
+        break_end = body.get("break_end") or None
+        if not (_TIME_RE.match(start_time) and _TIME_RE.match(end_time)) or start_time >= end_time:
+            return _json_error("Укажите корректные рабочие часы ЧЧ:ММ")
+        if (break_start and not break_end) or (break_end and not break_start):
+            return _json_error("Укажите начало и конец перерыва")
+        if break_start and break_end:
+            if not (_TIME_RE.match(str(break_start)) and _TIME_RE.match(str(break_end))) or str(break_start) >= str(break_end):
+                return _json_error("Неверный интервал перерыва")
+
+        wh = await repo.upsert_working_hours(
+            master.id,
+            weekday,
+            is_working=is_working,
+            start_time=start_time,
+            end_time=end_time,
+            break_start=str(break_start) if break_start else None,
+            break_end=str(break_end) if break_end else None,
+        )
+        return web.json_response({"day": asdict(wh)})
+
+    async def api_blocks_create(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        body = await _parse_json(request)
+        block_date = str(body.get("block_date") or "").strip()
+        try:
+            date.fromisoformat(block_date)
+        except ValueError:
+            return _json_error("Дата должна быть в формате ГГГГ-ММ-ДД")
+        start_time = body.get("start_time") or None
+        end_time = body.get("end_time") or None
+        if start_time or end_time:
+            if not (start_time and end_time and _TIME_RE.match(str(start_time)) and _TIME_RE.match(str(end_time)) and str(start_time) < str(end_time)):
+                return _json_error("Неверный интервал времени блокировки")
+        blk = await repo.add_blocked_slot(
+            master.id,
+            block_date=block_date,
+            start_time=str(start_time) if start_time else None,
+            end_time=str(end_time) if end_time else None,
+            reason=str(body.get("reason") or "")[:100],
+        )
+        return web.json_response({"block": asdict(blk)}, status=201)
+
+    async def api_blocks_delete(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        block_id = int(request.match_info["id"])
+        await repo.delete_blocked_slot(block_id, master.id)
+        return web.json_response({"ok": True})
+
+    # ------------------------------------------------------------------
+    # Appointments (Master)
+    # ------------------------------------------------------------------
+
+    async def api_master_appointments(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        tab = request.query.get("tab", "today")
+        now_dt = utc_now()
+        local_today = now_dt.astimezone(get_zone(master.timezone)).date()
+        if tab == "today":
+            s, e = day_bounds_utc(local_today, master.timezone)
+            items = await repo.list_master_appointments(
+                master.id, start_from_utc=s, start_to_utc=e, statuses=("pending", "confirmed", "completed", "no_show")
+            )
+        elif tab == "tomorrow":
+            s, e = day_bounds_utc(local_today + timedelta(days=1), master.timezone)
+            items = await repo.list_master_appointments(master.id, start_from_utc=s, start_to_utc=e, statuses=("pending", "confirmed"))
+        elif tab == "week":
+            s, _ = day_bounds_utc(local_today, master.timezone)
+            _, e = day_bounds_utc(local_today + timedelta(days=6), master.timezone)
+            items = await repo.list_master_appointments(master.id, start_from_utc=s, start_to_utc=e, statuses=("pending", "confirmed"))
+        elif tab == "pending":
+            items = await repo.list_master_appointments(master.id, start_from_utc=now_dt - timedelta(days=1), statuses=("pending",))
+        else:
+            items = await repo.list_master_appointments(master.id, descending=True, limit=40)
+        return web.json_response({"appointments": [_serialize_appointment(d) for d in items]})
+
+    async def api_master_calendar(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        tz = get_zone(master.timezone)
+        now_dt = utc_now()
+        local_today = now_dt.astimezone(tz).date()
+
+        month_raw = (request.query.get("month") or "").strip()
+        if month_raw:
+            try:
+                year, month = map(int, month_raw.split("-"))
+                if not (2000 <= year <= 2100 and 1 <= month <= 12):
+                    raise ValueError
+            except ValueError:
+                return _json_error("Параметр month должен быть в формате ГГГГ-ММ")
+        else:
+            year, month = local_today.year, local_today.month
+
+        _, num_days = calendar.monthrange(year, month)
+        month_start_local = datetime(year, month, 1, 0, 0, 0, tzinfo=tz)
+        next_month_local = (
+            datetime(year + 1, 1, 1, 0, 0, 0, tzinfo=tz)
+            if month == 12
+            else datetime(year, month + 1, 1, 0, 0, 0, tzinfo=tz)
+        )
+        month_start_utc = month_start_local.astimezone(timezone.utc)
+        month_end_utc = next_month_local.astimezone(timezone.utc)
+
+        month_appts = await repo.list_master_appointments(
+            master.id,
+            start_from_utc=month_start_utc,
+            start_to_utc=month_end_utc,
+        )
+        pending_all = await repo.list_master_appointments(
+            master.id,
+            start_from_utc=now_dt - timedelta(days=1),
+            statuses=("pending",),
+        )
+        wh_list = await repo.get_working_hours(master.id)
+        wh_by_wd = {w.weekday: w.is_working for w in wh_list}
+
+        month_prefix = f"{year:04d}-{month:02d}"
+        blocks = await repo.list_blocked_slots(
+            master.id,
+            from_date=f"{month_prefix}-01",
+            to_date=f"{month_prefix}-{num_days:02d}",
+        )
+        full_blocked_dates = {b.block_date for b in blocks if b.start_time is None or b.end_time is None}
+
+        days: dict[str, dict[str, Any]] = {}
+        for day_num in range(1, num_days + 1):
+            d = date(year, month, day_num)
+            d_iso = d.isoformat()
+            days[d_iso] = {
+                "confirmed": 0,
+                "pending": 0,
+                "completed": 0,
+                "revenue": 0,
+                "is_working": bool(wh_by_wd.get(d.weekday(), True)),
+                "is_blocked": d_iso in full_blocked_dates,
+            }
+
+        month_revenue = 0
+        month_bookings = 0
+        for detail in month_appts:
+            a = detail.appointment
+            local_dt = utc_to_local(a.start_utc, master.timezone)
+            d_iso = local_dt.date().isoformat()
+            if d_iso not in days:
+                continue
+            bucket = days[d_iso]
+            if a.status == "confirmed":
+                bucket["confirmed"] += 1
+                month_bookings += 1
+            elif a.status == "pending":
+                bucket["pending"] += 1
+                month_bookings += 1
+            elif a.status == "completed":
+                amt = a.paid_amount if a.paid_amount is not None else a.price
+                bucket["completed"] += 1
+                bucket["revenue"] += amt
+                month_revenue += amt
+                month_bookings += 1
+            elif a.status == "no_show":
+                month_bookings += 1
+
+        return web.json_response(
+            {
+                "month": month_prefix,
+                "today": local_today.isoformat(),
+                "days": days,
+                "appointments": [_serialize_appointment(d) for d in month_appts],
+                "pending_appointments": [_serialize_appointment(d) for d in pending_all],
+                "month_revenue": month_revenue,
+                "month_bookings": month_bookings,
+            }
+        )
+
+    async def api_master_appointment_create(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        gate = await plan_guard.can_create_booking(master)
+        if not gate.allowed:
+            return _json_error(gate.reason, status=402, code="LIMIT_REACHED")
+
+        body = await _parse_json(request)
+        try:
+            client_id = int(body["client_id"])
+            service_id = int(body["service_id"])
+            target_date = date.fromisoformat(str(body["date"]))
+            hhmm = str(body["time"])
+        except Exception:
+            return _json_error("Укажите клиента, услугу, дату и время")
+        if not _TIME_RE.match(hhmm):
+            return _json_error("Неверный формат времени")
+
+        client = await repo.get_client(client_id, master.id)
+        svc = await repo.get_service(service_id, master.id)
+        if client is None or svc is None:
+            return _json_error("Клиент или услуга не найдены", status=404, code="NOT_FOUND")
+
+        start_utc = local_to_utc(target_date, hhmm, master.timezone)
+        end_utc = start_utc + timedelta(minutes=svc.duration_min)
+        try:
+            appt = await repo.create_appointment(
+                master_id=master.id,
+                client_id=client.id,
+                service_id=svc.id,
+                service_name=svc.name,
+                price=svc.price,
+                duration_min=svc.duration_min,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                status="confirmed",
+                master_note=str(body.get("master_note") or "")[:300],
+                buffer_min=master.buffer_min,
+            )
+        except SlotConflictError:
+            return _json_error("Выбранное время пересекается с другой записью", status=409, code="SLOT_CONFLICT")
+
+        detail = await repo.get_appointment_detail(appt.id)
+        assert detail is not None
+        if bot and detail.client_tg_user_id:
+            dt_str = format_local_dt(appt.start_utc, master.timezone)
+            await safe_send_message(
+                bot,
+                detail.client_tg_user_id,
+                f"📅 <b>Мастер {esc(master.display_name)} записал вас на визит</b>\n\n"
+                f"💼 {esc(svc.name)} — {svc.price} ₽\n🕒 {dt_str}",
+            )
+        return web.json_response({"appointment": _serialize_appointment(detail)}, status=201)
+
+    async def api_master_appointment_confirm(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.appointment.master_id != master.id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        updated = await repo.update_appointment_status(appt_id, "confirmed")
+        assert updated is not None
+        if bot and updated.client_tg_user_id:
+            dt_str = format_local_dt(updated.appointment.start_utc, updated.master_timezone)
+            await safe_send_message(
+                bot,
+                updated.client_tg_user_id,
+                f"✅ <b>Запись подтверждена!</b>\n\n👩‍💼 {esc(updated.master_name)} ждёт вас {dt_str}\n💼 {esc(updated.appointment.service_name)}",
+            )
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    async def api_master_appointment_complete(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.appointment.master_id != master.id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        body = await _parse_json(request)
+        method = str(body.get("payment_method") or "cash")
+        if method not in ("cash", "card", "transfer", "free"):
+            method = "cash"
+        try:
+            paid_amount = 0 if method == "free" else int(body.get("paid_amount", detail.appointment.price))
+        except (TypeError, ValueError):
+            return _json_error("Неверная сумма оплаты")
+        if paid_amount < 0:
+            return _json_error("Сумма оплаты не может быть отрицательной")
+        updated = await repo.complete_and_pay_appointment(appt_id, payment_method=method, paid_amount=paid_amount)
+        assert updated is not None
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    async def api_master_appointment_reschedule(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.appointment.master_id != master.id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        if detail.appointment.status not in ("pending", "confirmed"):
+            return _json_error("Можно переносить только активные записи")
+
+        body = await _parse_json(request)
+        try:
+            target_date = date.fromisoformat(str(body.get("date") or ""))
+            hhmm = str(body.get("time") or "")
+        except ValueError:
+            return _json_error("Укажите корректную дату ГГГГ-ММ-ДД")
+        if not _TIME_RE.match(hhmm):
+            return _json_error("Укажите корректное время ЧЧ:ММ")
+
+        new_start = local_to_utc(target_date, hhmm, master.timezone)
+        new_end = new_start + timedelta(minutes=detail.appointment.duration_min)
+        try:
+            updated = await repo.reschedule_appointment(
+                appt_id,
+                master.id,
+                new_start_utc=new_start,
+                new_end_utc=new_end,
+                buffer_min=master.buffer_min,
+            )
+        except SlotConflictError:
+            return _json_error("Выбранное время пересекается с другой записью", status=409, code="SLOT_CONFLICT")
+        if updated is None:
+            return _json_error("Не удалось перенести запись", status=400)
+
+        if bot and updated.client_tg_user_id:
+            dt_str = format_local_dt(updated.appointment.start_utc, updated.master_timezone)
+            await safe_send_message(
+                bot,
+                updated.client_tg_user_id,
+                f"🔄 <b>Мастер перенёс вашу запись</b>\n\n"
+                f"👩‍💼 {esc(updated.master_name)}\n"
+                f"💼 {esc(updated.appointment.service_name)}\n"
+                f"🕒 Новое время: <b>{dt_str}</b>",
+            )
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    async def api_master_free_windows(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        services = await repo.list_services(master.id, active_only=True)
+        if not services:
+            return _json_error("Нет активных услуг для расчёта окон")
+        svc_id_raw = (request.query.get("service_id") or "").strip()
+        svc = next((s for s in services if svc_id_raw.isdigit() and s.id == int(svc_id_raw)), services[0])
+        days_raw = (request.query.get("days") or "7").strip()
+        days_ahead = max(1, min(14, int(days_raw))) if days_raw.isdigit() else 7
+
+        wh = await repo.get_working_hours(master.id)
+        blocks = await repo.list_blocked_slots(master.id)
+        now_dt = utc_now()
+        local_today = now_dt.astimezone(get_zone(master.timezone)).date()
+        appts = [
+            d.appointment
+            for d in await repo.list_master_appointments(
+                master.id, start_from_utc=now_dt - timedelta(days=1), statuses=("pending", "confirmed")
+            )
+        ]
+
+        day_rows: list[dict[str, Any]] = []
+        text_lines = [f"Свободные окошки ({master.business_title} — {svc.name}, {svc.price} ₽):"]
+        for offset in range(days_ahead):
+            d = local_today + timedelta(days=offset)
+            slots = get_available_slots(
+                master=master,
+                working_hours=wh,
+                blocked_slots=blocks,
+                appointments=appts,
+                target_date=d,
+                duration_min=svc.duration_min,
+                now_utc=now_dt,
+            )
+            if not slots:
+                continue
+            wd = WEEKDAY_NAMES_SHORT[d.weekday()]
+            label = f"{wd}, {d.strftime('%d.%m')}"
+            day_rows.append({"date": d.isoformat(), "label": label, "slots": slots})
+            text_lines.append(f"• {label}: {', '.join(slots[:8])}" + ("..." if len(slots) > 8 else ""))
+
+        bot_username = await _get_bot_username()
+        booking_link = (
+            f"https://t.me/{bot_username}?start=m_{master.slug}"
+            if bot_username
+            else (f"{settings.webapp_url.rstrip('/')}/?slug={master.slug}" if settings.webapp_url else f"/?slug={master.slug}")
+        )
+        if len(day_rows) == 0:
+            text_lines = ["На ближайшие дни свободных окошек не осталось."]
+        else:
+            text_lines.append(f"\nЗапись онлайн: {booking_link}")
+
+        return web.json_response(
+            {
+                "service_id": svc.id,
+                "service_name": svc.name,
+                "days": day_rows,
+                "text": "\n".join(text_lines),
+            }
+        )
+
+    async def api_master_appointment_cancel(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.appointment.master_id != master.id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        updated = await repo.update_appointment_status(appt_id, "cancelled_master")
+        assert updated is not None
+        if bot and updated.client_tg_user_id:
+            dt_str = format_local_dt(updated.appointment.start_utc, updated.master_timezone)
+            await safe_send_message(
+                bot,
+                updated.client_tg_user_id,
+                f"🚫 <b>Мастер отменил запись</b>\n\n👩‍💼 {esc(updated.master_name)}\n💼 {esc(updated.appointment.service_name)} · {dt_str}",
+            )
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    async def api_master_appointment_noshow(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.appointment.master_id != master.id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        updated = await repo.update_appointment_status(appt_id, "no_show")
+        assert updated is not None
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    async def api_master_appointment_note(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.appointment.master_id != master.id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        body = await _parse_json(request)
+        updated = await repo.update_appointment_note(appt_id, str(body.get("master_note") or "")[:500])
+        assert updated is not None
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    # ------------------------------------------------------------------
+    # Clients (Master)
+    # ------------------------------------------------------------------
+
+    async def api_master_clients_list(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        filter_mode = request.query.get("filter", "all")
+        q = request.query.get("q", "")
+        if filter_mode in ("vip", "sleeping") and not is_pro(master):
+            return _json_error("Фильтры VIP и «Спящие» доступны на тарифе Pro", status=402, code="LIMIT_REACHED")
+        items = await repo.list_clients(master.id, search=q, filter_mode=filter_mode)
+        return web.json_response(
+            {
+                "clients": [
+                    {
+                        **asdict(i.client),
+                        "visits_count": i.visits_count,
+                        "upcoming_count": i.upcoming_count,
+                        "no_shows_count": i.no_shows_count,
+                        "ltv": i.ltv,
+                        "last_visit_label": format_local_dt(i.last_visit_utc, master.timezone) if i.last_visit_utc else None,
+                    }
+                    for i in items
+                ]
+            }
+        )
+
+    async def api_master_clients_create(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        gate = await plan_guard.can_add_client(master)
+        if not gate.allowed:
+            return _json_error(gate.reason, status=402, code="LIMIT_REACHED")
+        body = await _parse_json(request)
+        name = str(body.get("name") or "").strip()
+        if len(name) < 2 or len(name) > 60:
+            return _json_error("Имя клиента должно быть от 2 до 60 символов")
+        cli = await repo.create_offline_client(
+            master.id,
+            name=name,
+            phone=str(body.get("phone") or "")[:30],
+            notes=str(body.get("notes") or "")[:500],
+        )
+        return web.json_response({"client": asdict(cli)}, status=201)
+
+    async def api_master_client_detail(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        client_id = int(request.match_info["id"])
+        stats = await repo.get_client_with_stats(client_id, master.id)
+        if stats is None:
+            return _json_error("Клиент не найден", status=404, code="NOT_FOUND")
+        appts = await repo.list_master_appointments(master.id, client_id=client_id, descending=True, limit=15)
+        return web.json_response(
+            {
+                "client": {
+                    **asdict(stats.client),
+                    "visits_count": stats.visits_count,
+                    "upcoming_count": stats.upcoming_count,
+                    "no_shows_count": stats.no_shows_count,
+                    "ltv": stats.ltv,
+                    "last_visit_label": format_local_dt(stats.last_visit_utc, master.timezone) if stats.last_visit_utc else None,
+                },
+                "history": [_serialize_appointment(a) for a in appts],
+            }
+        )
+
+    async def api_master_client_patch(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        client_id = int(request.match_info["id"])
+        existing = await repo.get_client(client_id, master.id)
+        if existing is None:
+            return _json_error("Клиент не найден", status=404, code="NOT_FOUND")
+        body = await _parse_json(request)
+        if "tags" in body:
+            if not plan_guard.can_use_tags(master):
+                return _json_error("Теги клиентов (например VIP) доступны только на тарифе Pro", status=402, code="LIMIT_REACHED")
+            await repo.update_client_tags(client_id, master.id, str(body["tags"])[:120])
+        if "notes" in body:
+            await repo.update_client_notes(client_id, master.id, str(body["notes"])[:500])
+        if "name" in body or "phone" in body:
+            await repo.update_client_contact(
+                client_id,
+                master.id,
+                name=str(body["name"])[:60] if "name" in body else None,
+                phone=str(body["phone"])[:30] if "phone" in body else None,
+            )
+        stats = await repo.get_client_with_stats(client_id, master.id)
+        assert stats is not None
+        return web.json_response({"client": asdict(stats.client)})
+
+    async def api_master_client_delete(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        client_id = int(request.match_info["id"])
+        existing = await repo.get_client(client_id, master.id)
+        if existing is None:
+            return _json_error("Клиент не найден", status=404, code="NOT_FOUND")
+        deleted = await repo.delete_client(client_id, master.id)
+        if not deleted:
+            return _json_error("Нельзя удалить клиента с историей записей", status=409, code="HAS_APPOINTMENTS")
+        return web.json_response({"deleted": True})
+
+    # ------------------------------------------------------------------
+    # Analytics, CSV Export, Broadcast, Billing
+    # ------------------------------------------------------------------
+
+    async def api_master_analytics(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        days_raw = request.query.get("days", "30")
+        days: int | None = None if days_raw == "0" else max(1, min(365, int(days_raw))) if days_raw.isdigit() else 30
+
+        now_dt = utc_now()
+        basic = await get_basic_stats(repo, master, now_dt)
+        pro_active = plan_guard.can_use_pro_analytics(master, now_dt)
+        pro_data = None
+        daily_series: list[dict[str, Any]] = []
+
+        if pro_active:
+            stats = await get_pro_stats(repo, master, period_days=days, now_utc=now_dt)
+            pro_data = {
+                "period_label": stats.period_label,
+                "total_bookings": stats.total_bookings,
+                "completed_count": stats.completed_count,
+                "cancelled_count": stats.cancelled_count,
+                "no_show_count": stats.no_show_count,
+                "revenue": stats.revenue,
+                "avg_check": stats.avg_check,
+                "unique_clients": stats.unique_clients,
+                "repeat_clients": stats.repeat_clients,
+                "repeat_rate_pct": stats.repeat_rate_pct,
+                "no_show_rate_pct": stats.no_show_rate_pct,
+                "top_services": [{"name": n, "count": c, "revenue": r} for n, c, r in stats.top_services],
+                "payment_breakdown": stats.payment_breakdown,
+            }
+            # Daily series for last 14 days
+            local_today = now_dt.astimezone(get_zone(master.timezone)).date()
+            start_day = local_today - timedelta(days=13)
+            s_utc, _ = day_bounds_utc(start_day, master.timezone)
+            _, e_utc = day_bounds_utc(local_today, master.timezone)
+            completed_14 = await repo.list_master_appointments(
+                master.id, start_from_utc=s_utc, start_to_utc=e_utc, statuses=("completed",)
+            )
+            buckets: dict[date, int] = {start_day + timedelta(days=i): 0 for i in range(14)}
+            for d in completed_14:
+                ld = utc_to_local(d.appointment.start_utc, master.timezone).date()
+                if ld in buckets:
+                    buckets[ld] += d.appointment.paid_amount if d.appointment.paid_amount is not None else d.appointment.price
+            daily_series = [
+                {"date": d.isoformat(), "label": d.strftime("%d.%m"), "revenue": rev}
+                for d, rev in sorted(buckets.items())
+            ]
+
+        return web.json_response(
+            {
+                "is_pro": pro_active,
+                "basic": asdict(basic),
+                "pro": pro_data,
+                "daily_series": daily_series,
+            }
+        )
+
+    async def api_master_export(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        if not plan_guard.can_export_csv(master):
+            return _json_error("Экспорт в CSV доступен только в Pro", status=402, code="LIMIT_REACHED")
+        kind = request.match_info["kind"]
+        if kind == "bookings":
+            data = await export_appointments_csv(repo, master)
+            fname = f"bookings_{master.slug}.csv"
+        elif kind == "clients":
+            data = await export_clients_csv(repo, master)
+            fname = f"clients_{master.slug}.csv"
+        else:
+            return _json_error("Неизвестный тип экспорта", status=404)
+        return web.Response(
+            body=data,
+            headers={
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": f'attachment; filename="{fname}"',
+            },
+        )
+
+    async def api_master_broadcast_preview(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        if not plan_guard.can_broadcast(master):
+            return _json_error("Массовые рассылки доступны только в Pro", status=402, code="LIMIT_REACHED")
+        seg = (request.query.get("segment") or "all").strip()
+        if seg not in ("all", "vip", "sleeping"):
+            seg = "all"
+        items = await repo.list_clients(master.id, filter_mode=seg)
+        recipients = [i.client for i in items if i.client.tg_user_id is not None]
+        return web.json_response({"segment": seg, "count": len(recipients)})
+
+    async def api_master_broadcast(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        if not plan_guard.can_broadcast(master):
+            return _json_error("Массовые рассылки доступны только в Pro", status=402, code="LIMIT_REACHED")
+        body = await _parse_json(request)
+        seg = str(body.get("segment") or "all")
+        if seg not in ("all", "vip", "sleeping"):
+            seg = "all"
+        text = str(body.get("text") or "").strip()
+        if len(text) < 3 or len(text) > 1500:
+            return _json_error("Текст рассылки должен быть от 3 до 1500 символов")
+
+        items = await repo.list_clients(master.id, filter_mode=seg)
+        recipients = [i.client for i in items if i.client.tg_user_id is not None]
+        if not recipients:
+            return _json_error("В выбранном сегменте нет клиентов с Telegram")
+
+        if bot is None:
+            # Demo mode simulation
+            return web.json_response({"total": len(recipients), "sent": len(recipients), "failed": 0, "simulated": True})
+
+        bot_username = await _get_bot_username()
+        link = f"https://t.me/{bot_username}?start=m_{master.slug}" if bot_username else ""
+        payload = f"💌 <b>Сообщение от {esc(master.display_name)}</b> ({esc(master.business_title)})\n\n{esc(text)}"
+        if link:
+            payload += f'\n\n👉 <a href="{link}">Записаться онлайн</a>'
+
+        sent = 0
+        failed = 0
+        for cli in recipients:
+            assert cli.tg_user_id is not None
+            ok = await safe_send_message(bot, cli.tg_user_id, payload)
+            if ok:
+                sent += 1
+            else:
+                failed += 1
+            await asyncio.sleep(0.05)
+        return web.json_response({"total": len(recipients), "sent": sent, "failed": failed})
+
+    async def api_pro_status(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        raw_usage = await plan_guard.get_usage_summary(master)
+        return web.json_response(
+            {
+                "master": _serialize_master(master),
+                "usage": {k: {"current": v[0], "limit": v[1]} for k, v in raw_usage.items()},
+            }
+        )
+
+    async def api_pro_trial(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        ok, msg, updated = await plan_guard.activate_trial(master)
+        if not ok:
+            return _json_error(msg, status=400, code="TRIAL_USED")
+        return web.json_response({"message": msg, "master": _serialize_master(updated)})
+
+    async def api_pro_promo(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        body = await _parse_json(request)
+        code = str(body.get("code") or "").strip()
+        if not code:
+            return _json_error("Введите промокод")
+        ok, msg, updated = await plan_guard.redeem_promo_code(master, code)
+        if not ok:
+            return _json_error(msg, status=400, code="INVALID_PROMO")
+        return web.json_response({"message": msg, "master": _serialize_master(updated)})
+
+    async def api_pro_invoice(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        if bot is None and settings.demo_mode:
+            updated = await plan_guard.grant_pro(
+                master.id,
+                settings.pro_duration_days,
+                provider="demo_stars",
+                amount=settings.pro_price_stars,
+                currency="XTR",
+                payload="demo_miniapp",
+            )
+            return web.json_response(
+                {
+                    "activated_demo": True,
+                    "message": f"Демо-режим: тариф Pro активирован на {settings.pro_duration_days} дн.!",
+                    "master": _serialize_master(updated),
+                }
+            )
+        if bot is None:
+            return _json_error("Бот не подключён для выставления счёта", status=503)
+
+        invoice_url = await bot.create_invoice_link(
+            title=f"Ритм Pro на {settings.pro_duration_days} дней",
+            description="Безлимитные услуги, клиенты и записи, напоминания за 2ч, утренняя сводка, аналитика, CSV и рассылки.",
+            payload=f"pro_stars:{master.id}:{settings.pro_duration_days}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=f"Pro ({settings.pro_duration_days} дн.)", amount=settings.pro_price_stars)],
+        )
+        return web.json_response({"invoice_url": invoice_url, "activated_demo": False})
+
+    # ------------------------------------------------------------------
+    # Public Client Booking & Client 'My Bookings'
+    # ------------------------------------------------------------------
+
+    async def api_public_masters(request: web.Request) -> web.Response:
+        resolve_request_user(request, settings)
+        q = (request.query.get("q") or "").strip()
+        niche = (request.query.get("niche") or "all").strip()
+        sort = (request.query.get("sort") or "rating").strip()
+        masters = await repo.search_masters(query=q, niche=niche, sort=sort)
+        return web.json_response({"masters": masters})
+
+    async def api_public_master(request: web.Request) -> web.Response:
+        resolve_request_user(request, settings)
+        slug = request.match_info["slug"]
+        master = await repo.get_master_by_slug(slug)
+        if master is None or master.is_archived:
+            return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
+        services = await repo.list_services(master.id, active_only=True)
+        rating_avg, reviews_count = await repo.get_master_rating_summary(master.id)
+        return web.json_response(
+            {
+                "master": {
+                    "id": master.id,
+                    "slug": master.slug,
+                    "display_name": master.display_name,
+                    "business_title": master.business_title,
+                    "niche": master.niche,
+                    "bio": master.bio,
+                    "timezone": master.timezone,
+                    "is_accepting_bookings": master.is_accepting_bookings,
+                    "show_branding": plan_guard.show_branding(master),
+                    "rating_avg": rating_avg,
+                    "reviews_count": reviews_count,
+                },
+                "services": [asdict(s) for s in services],
+            }
+        )
+
+    async def api_public_reviews(request: web.Request) -> web.Response:
+        resolve_request_user(request, settings)
+        slug = request.match_info["slug"]
+        master = await repo.get_master_by_slug(slug)
+        if master is None or master.is_archived:
+            return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
+        rating_avg, reviews_count = await repo.get_master_rating_summary(master.id)
+        reviews = await repo.list_master_reviews(master.id, limit=25)
+        return web.json_response(
+            {
+                "rating_avg": rating_avg,
+                "reviews_count": reviews_count,
+                "reviews": [asdict(r) for r in reviews],
+            }
+        )
+
+    async def api_public_dates(request: web.Request) -> web.Response:
+        resolve_request_user(request, settings)
+        slug = request.match_info["slug"]
+        master = await repo.get_master_by_slug(slug)
+        if master is None or master.is_archived:
+            return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
+        if not master.is_accepting_bookings:
+            return web.json_response({"dates": []})
+        svc_id_raw = request.query.get("service_id", "")
+        if not svc_id_raw.isdigit():
+            return _json_error("Укажите service_id")
+        svc = await repo.get_service(int(svc_id_raw), master.id)
+        if svc is None or not svc.is_active:
+            return _json_error("Услуга не найдена", status=404, code="NOT_FOUND")
+
+        wh = await repo.get_working_hours(master.id)
+        blocks = await repo.list_blocked_slots(master.id)
+        now_dt = utc_now()
+        appts = [
+            d.appointment
+            for d in await repo.list_master_appointments(
+                master.id, start_from_utc=now_dt - timedelta(days=1), statuses=("pending", "confirmed")
+            )
+        ]
+        days_raw = (request.query.get("days") or "35").strip()
+        days_ahead = max(1, min(60, int(days_raw))) if days_raw.isdigit() else 35
+        dates = get_available_dates(
+            master=master,
+            working_hours=wh,
+            blocked_slots=blocks,
+            appointments=appts,
+            duration_min=svc.duration_min,
+            days_ahead=days_ahead,
+            now_utc=now_dt,
+        )
+        return web.json_response(
+            {"dates": [{"date": d.isoformat(), "slots_count": cnt} for d, cnt in dates]}
+        )
+
+    async def api_public_slots(request: web.Request) -> web.Response:
+        resolve_request_user(request, settings)
+        slug = request.match_info["slug"]
+        master = await repo.get_master_by_slug(slug)
+        if master is None or master.is_archived:
+            return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
+        if not master.is_accepting_bookings:
+            return web.json_response({"slots": []})
+        svc_id_raw = request.query.get("service_id", "")
+        date_raw = request.query.get("date", "")
+        if not svc_id_raw.isdigit():
+            return _json_error("Укажите service_id")
+        try:
+            target_date = date.fromisoformat(date_raw)
+        except ValueError:
+            return _json_error("Укажите date в формате ГГГГ-ММ-ДД")
+        svc = await repo.get_service(int(svc_id_raw), master.id)
+        if svc is None or not svc.is_active:
+            return _json_error("Услуга не найдена", status=404, code="NOT_FOUND")
+
+        wh = await repo.get_working_hours(master.id)
+        blocks = await repo.list_blocked_slots(master.id, from_date=target_date.isoformat(), to_date=target_date.isoformat())
+        s_utc, e_utc = day_bounds_utc(target_date, master.timezone)
+        appts = [
+            x.appointment
+            for x in await repo.list_master_appointments(
+                master.id,
+                start_from_utc=s_utc - timedelta(hours=12),
+                start_to_utc=e_utc + timedelta(hours=12),
+                statuses=("pending", "confirmed"),
+            )
+        ]
+        slots = get_available_slots(
+            master=master,
+            working_hours=wh,
+            blocked_slots=blocks,
+            appointments=appts,
+            target_date=target_date,
+            duration_min=svc.duration_min,
+        )
+        return web.json_response({"slots": slots})
+
+    async def api_public_book(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        slug = request.match_info["slug"]
+        master = await repo.get_master_by_slug(slug)
+        if master is None or master.is_archived:
+            return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
+        if not master.is_accepting_bookings:
+            return _json_error(
+                "Специалист временно приостановил приём новых записей",
+                status=403,
+                code="BOOKING_PAUSED",
+            )
+
+        body = await _parse_json(request)
+        try:
+            service_id = int(body["service_id"])
+            target_date = date.fromisoformat(str(body["date"]))
+            hhmm = str(body["time"])
+        except Exception:
+            return _json_error("Укажите услугу, дату и время")
+        if not _TIME_RE.match(hhmm):
+            return _json_error("Неверный формат времени")
+
+        svc = await repo.get_service(service_id, master.id)
+        if svc is None or not svc.is_active:
+            return _json_error("Услуга не найдена", status=404, code="NOT_FOUND")
+
+        # Freemium client cap check for new clients
+        existing_clients = await repo.list_clients(master.id)
+        already_client = any(c.client.tg_user_id == user.tg_user_id for c in existing_clients)
+        if not already_client:
+            cli_gate = await plan_guard.can_add_client(master)
+            if not cli_gate.allowed:
+                if bot:
+                    await safe_send_message(
+                        bot,
+                        master.tg_user_id,
+                        f"⚠️ <b>Новый клиент не смог записаться через Mini App!</b>\n"
+                        f"Достигнут лимит базы клиентов Free ({cli_gate.limit}).",
+                        reply_markup=InlineKeyboardMarkup(
+                            inline_keyboard=[[InlineKeyboardButton(text="💎 Перейти на Pro", callback_data="pro:menu")]]
+                        ),
+                    )
+                return _json_error(
+                    "К сожалению, онлайн-запись к этому специалисту временно приостановлена.",
+                    status=402,
+                    code="MASTER_LIMIT_REACHED",
+                )
+
+        bk_gate = await plan_guard.can_create_booking(master)
+        if not bk_gate.allowed:
+            if bot:
+                await safe_send_message(
+                    bot,
+                    master.tg_user_id,
+                    f"⚠️ <b>Клиент пытался записаться, но лимит записей Free ({bk_gate.limit}/мес) исчерпан!</b>",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="💎 Перейти на Pro", callback_data="pro:menu")]]
+                    ),
+                )
+            return _json_error(
+                "К сожалению, онлайн-запись на этот месяц временно недоступна.",
+                status=402,
+                code="MASTER_LIMIT_REACHED",
+            )
+
+        phone = str(body.get("phone") or "").strip()[:30]
+        comment = str(body.get("comment") or "").strip()[:300]
+        client, _ = await repo.get_or_create_client_by_tg(
+            master.id,
+            tg_user_id=user.tg_user_id,
+            tg_username=user.username,
+            name=user.full_name,
+            phone=phone,
+        )
+
+        start_utc = local_to_utc(target_date, hhmm, master.timezone)
+        end_utc = start_utc + timedelta(minutes=svc.duration_min)
+        status = "confirmed" if master.auto_confirm else "pending"
+
+        try:
+            appt = await repo.create_appointment(
+                master_id=master.id,
+                client_id=client.id,
+                service_id=svc.id,
+                service_name=svc.name,
+                price=svc.price,
+                duration_min=svc.duration_min,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                status=status,
+                client_comment=comment,
+                buffer_min=master.buffer_min,
+            )
+        except SlotConflictError:
+            return _json_error("Это время только что заняли. Выберите другое окно.", status=409, code="SLOT_CONFLICT")
+
+        detail = await repo.get_appointment_detail(appt.id)
+        assert detail is not None
+        if bot:
+            dt_str = format_local_dt(appt.start_utc, master.timezone)
+            await safe_send_message(
+                bot,
+                master.tg_user_id,
+                f"🔔 <b>Новая запись через Mini App!</b>\n\n"
+                f"👤 {esc(client.name)}\n💼 {esc(svc.name)} — {svc.price} ₽\n🕒 {dt_str}",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="📋 Открыть запись", callback_data=f"bk:view:{appt.id}:today")]]
+                ),
+            )
+            await safe_send_message(
+                bot,
+                user.tg_user_id,
+                f"🎉 <b>Вы записаны!</b>\n\n👩‍💼 {esc(master.display_name)}\n💼 {esc(svc.name)} — {svc.price} ₽\n🕒 {dt_str}",
+            )
+        return web.json_response({"appointment": _serialize_appointment(detail)}, status=201)
+
+    async def api_client_bookings(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        upcoming = await repo.list_client_appointments(user.tg_user_id, upcoming_only=True)
+        upcoming_ids = {d.appointment.id for d in upcoming}
+        raw_history = await repo.list_client_appointments(user.tg_user_id, upcoming_only=False, limit=20)
+        history = [d for d in raw_history if d.appointment.id not in upcoming_ids][:15]
+        masters = await repo.list_client_masters(user.tg_user_id)
+        reviewed_ids = await repo.get_reviewed_appointment_ids(user.tg_user_id)
+        now_dt = utc_now()
+
+        def _enrich(d: AppointmentDetail) -> dict[str, Any]:
+            item = _serialize_appointment(d)
+            m = next((x for x in masters if x.id == d.appointment.master_id), None)
+            limit_h = m.cancel_limit_hours if m else 3
+            item["can_cancel"] = (
+                d.appointment.status in ("pending", "confirmed")
+                and (parse_utc(d.appointment.start_utc) - now_dt >= timedelta(hours=limit_h))
+            )
+            item["cancel_limit_hours"] = limit_h
+            item["has_review"] = d.appointment.id in reviewed_ids
+            item["can_review"] = d.appointment.status == "completed" and not item["has_review"]
+            return item
+
+        return web.json_response(
+            {
+                "upcoming": [_enrich(d) for d in upcoming],
+                "history": [_enrich(d) for d in history],
+                "masters": [_serialize_master(m) for m in masters],
+            }
+        )
+
+    async def api_client_reschedule(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.client_tg_user_id != user.tg_user_id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        if detail.appointment.status not in ("pending", "confirmed"):
+            return _json_error("Можно переносить только активные записи")
+
+        master = await repo.get_master_by_id(detail.appointment.master_id)
+        assert master is not None
+        limit_h = master.cancel_limit_hours
+        if parse_utc(detail.appointment.start_utc) - utc_now() < timedelta(hours=limit_h):
+            return _json_error(f"Перенос онлайн закрыт менее чем за {limit_h} ч до визита", status=400)
+
+        body = await _parse_json(request)
+        try:
+            target_date = date.fromisoformat(str(body.get("date") or ""))
+            hhmm = str(body.get("time") or "")
+        except ValueError:
+            return _json_error("Укажите корректную дату")
+        if not _TIME_RE.match(hhmm):
+            return _json_error("Укажите корректное время")
+
+        wh = await repo.get_working_hours(master.id)
+        blocks = await repo.list_blocked_slots(master.id, from_date=target_date.isoformat(), to_date=target_date.isoformat())
+        s_utc, e_utc = day_bounds_utc(target_date, master.timezone)
+        appts = [
+            x.appointment
+            for x in await repo.list_master_appointments(
+                master.id,
+                start_from_utc=s_utc - timedelta(hours=12),
+                start_to_utc=e_utc + timedelta(hours=12),
+                statuses=("pending", "confirmed"),
+            )
+            if x.appointment.id != appt_id
+        ]
+        avail = get_available_slots(
+            master=master,
+            working_hours=wh,
+            blocked_slots=blocks,
+            appointments=appts,
+            target_date=target_date,
+            duration_min=detail.appointment.duration_min,
+        )
+        if hhmm not in avail:
+            return _json_error("Выбранное время уже занято или недоступно", status=409, code="SLOT_CONFLICT")
+
+        new_start = local_to_utc(target_date, hhmm, master.timezone)
+        new_end = new_start + timedelta(minutes=detail.appointment.duration_min)
+        try:
+            updated = await repo.reschedule_appointment(
+                appt_id,
+                master.id,
+                new_start_utc=new_start,
+                new_end_utc=new_end,
+                buffer_min=master.buffer_min,
+            )
+        except SlotConflictError:
+            return _json_error("Выбранное время только что заняли", status=409, code="SLOT_CONFLICT")
+        assert updated is not None
+
+        if bot:
+            dt_str = format_local_dt(updated.appointment.start_utc, updated.master_timezone)
+            await safe_send_message(
+                bot,
+                updated.master_tg_user_id,
+                f"🔄 <b>Клиент перенёс запись (через Mini App)</b>\n\n"
+                f"👤 {esc(updated.client_name)}\n💼 {esc(updated.appointment.service_name)} · {dt_str}",
+            )
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    async def api_client_review(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.client_tg_user_id != user.tg_user_id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        if detail.appointment.status != "completed":
+            return _json_error("Отзыв можно оставить только после завершённого визита", status=400)
+
+        body = await _parse_json(request)
+        try:
+            rating = int(body.get("rating", 0))
+        except (TypeError, ValueError):
+            rating = 0
+        if not (1 <= rating <= 5):
+            return _json_error("Оценка должна быть от 1 до 5")
+        comment = str(body.get("comment") or "").strip()[:500]
+        try:
+            rev = await repo.create_review(
+                master_id=detail.appointment.master_id,
+                client_id=detail.appointment.client_id,
+                appointment_id=appt_id,
+                rating=rating,
+                comment=comment,
+            )
+        except ReviewAlreadyExistsError:
+            return _json_error("Отзыв на этот визит уже оставлен", status=409, code="REVIEW_EXISTS")
+        return web.json_response({"review": asdict(rev)}, status=201)
+
+    async def api_client_cancel(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        appt_id = int(request.match_info["id"])
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None or detail.client_tg_user_id != user.tg_user_id:
+            return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
+        master = await repo.get_master_by_id(detail.appointment.master_id)
+        limit_h = master.cancel_limit_hours if master else 3
+        if parse_utc(detail.appointment.start_utc) - utc_now() < timedelta(hours=limit_h):
+            return _json_error(f"Отмена онлайн закрыта менее чем за {limit_h} ч до визита", status=400)
+        updated = await repo.update_appointment_status(appt_id, "cancelled_client")
+        assert updated is not None
+        if bot:
+            dt_str = format_local_dt(updated.appointment.start_utc, updated.master_timezone)
+            await safe_send_message(
+                bot,
+                updated.master_tg_user_id,
+                f"❌ <b>Клиент отменил запись (через Mini App)</b>\n\n👤 {esc(updated.client_name)}\n💼 {esc(updated.appointment.service_name)} · {dt_str}",
+            )
+        return web.json_response({"appointment": _serialize_appointment(updated)})
+
+    # Register routes
+    app.router.add_get("/", index_page)
+    app.router.add_static("/static", STATIC_DIR, show_index=False)
+
+    app.router.add_get("/api/bootstrap", api_bootstrap)
+    app.router.add_post("/api/master/onboard", api_onboard)
+    app.router.add_get("/api/master/dashboard", api_master_dashboard)
+    app.router.add_patch("/api/master/profile", api_master_profile_patch)
+    app.router.add_post("/api/master/change-niche", api_master_change_niche)
+    app.router.add_post("/api/master/archive", api_master_archive)
+    app.router.add_post("/api/master/restore", api_master_restore)
+
+    app.router.add_get("/api/master/services", api_services_list)
+    app.router.add_post("/api/master/services", api_services_create)
+    app.router.add_patch("/api/master/services/{id}", api_services_patch)
+    app.router.add_delete("/api/master/services/{id}", api_services_delete)
+
+    app.router.add_get("/api/master/schedule", api_schedule_get)
+    app.router.add_put("/api/master/schedule/{weekday}", api_schedule_put)
+    app.router.add_post("/api/master/blocks", api_blocks_create)
+    app.router.add_delete("/api/master/blocks/{id}", api_blocks_delete)
+
+    app.router.add_get("/api/master/appointments", api_master_appointments)
+    app.router.add_get("/api/master/calendar", api_master_calendar)
+    app.router.add_get("/api/master/free-windows", api_master_free_windows)
+    app.router.add_post("/api/master/appointments", api_master_appointment_create)
+    app.router.add_post("/api/master/appointments/{id}/confirm", api_master_appointment_confirm)
+    app.router.add_post("/api/master/appointments/{id}/complete", api_master_appointment_complete)
+    app.router.add_post("/api/master/appointments/{id}/reschedule", api_master_appointment_reschedule)
+    app.router.add_post("/api/master/appointments/{id}/cancel", api_master_appointment_cancel)
+    app.router.add_post("/api/master/appointments/{id}/noshow", api_master_appointment_noshow)
+    app.router.add_patch("/api/master/appointments/{id}/note", api_master_appointment_note)
+
+    app.router.add_get("/api/master/clients", api_master_clients_list)
+    app.router.add_post("/api/master/clients", api_master_clients_create)
+    app.router.add_get("/api/master/clients/{id}", api_master_client_detail)
+    app.router.add_patch("/api/master/clients/{id}", api_master_client_patch)
+    app.router.add_delete("/api/master/clients/{id}", api_master_client_delete)
+
+    app.router.add_get("/api/master/analytics", api_master_analytics)
+    app.router.add_get("/api/master/export/{kind}", api_master_export)
+    app.router.add_get("/api/master/broadcast/preview", api_master_broadcast_preview)
+    app.router.add_post("/api/master/broadcast", api_master_broadcast)
+
+    app.router.add_get("/api/pro/status", api_pro_status)
+    app.router.add_post("/api/pro/trial", api_pro_trial)
+    app.router.add_post("/api/pro/promo", api_pro_promo)
+    app.router.add_post("/api/pro/invoice", api_pro_invoice)
+
+    app.router.add_get("/api/public/masters", api_public_masters)
+    app.router.add_get("/api/public/master/{slug}", api_public_master)
+    app.router.add_get("/api/public/master/{slug}/reviews", api_public_reviews)
+    app.router.add_get("/api/public/master/{slug}/dates", api_public_dates)
+    app.router.add_get("/api/public/master/{slug}/slots", api_public_slots)
+    app.router.add_post("/api/public/master/{slug}/book", api_public_book)
+
+    app.router.add_get("/api/client/bookings", api_client_bookings)
+    app.router.add_post("/api/client/bookings/{id}/reschedule", api_client_reschedule)
+    app.router.add_post("/api/client/bookings/{id}/review", api_client_review)
+    app.router.add_post("/api/client/bookings/{id}/cancel", api_client_cancel)
+
+    return app

@@ -1,0 +1,332 @@
+import { apiFetch, initTelegramSdk, state } from "./api.js";
+import { cleanNicheLabel, esc, icon, toast } from "./ui.js";
+import { openProModal, renderMasterTab } from "./views/master.js";
+import { renderClientTab } from "./views/client.js";
+
+const MASTER_TABS = [
+  { id: "bookings", label: "Записи", iconName: "calendar" },
+  { id: "clients", label: "Клиенты", iconName: "users" },
+  { id: "catalog", label: "Услуги", iconName: "layers" },
+  { id: "money", label: "Деньги", iconName: "chart" },
+  { id: "profile", label: "Профиль", iconName: "user" },
+];
+
+const CLIENT_TABS = [
+  { id: "search", label: "Поиск", iconName: "search" },
+  { id: "book", label: "Запись", iconName: "plus" },
+  { id: "my", label: "Мои записи", iconName: "calendar" },
+  { id: "profile", label: "Профиль", iconName: "user" },
+];
+
+let role = "master"; // 'master' | 'client' | 'onboard'
+let masterTab = "bookings";
+let clientTab = "search";
+let activeSlug = null;
+
+async function loadBootstrap() {
+  const urlSlug = new URLSearchParams(window.location.search).get("slug") || "";
+  const qs = urlSlug ? `?slug=${encodeURIComponent(urlSlug)}` : "";
+  const data = await apiFetch(`/api/bootstrap${qs}`);
+  state.bootstrap = data;
+  state.demoMode = data.demo_mode;
+  if (data.target_slug) {
+    activeSlug = data.target_slug;
+  } else if (data.master && !activeSlug) {
+    activeSlug = data.master.slug;
+  }
+  return data;
+}
+
+function renderTopbar() {
+  const b = state.bootstrap;
+  const topbar = document.getElementById("topbar");
+  const isClientMode = role === "client";
+  const showSwitch = Boolean(b?.master || b?.demo_mode);
+  const titleText =
+    role === "master" && b?.master
+      ? b.master.display_name
+      : role === "client"
+        ? "Поиск и запись"
+        : "Ритм";
+
+  topbar.innerHTML = `
+    <div class="topbar-title-group">
+      <div class="topbar-title">${esc(titleText)}</div>
+      ${b?.demo_mode ? `<span class="demo-tag">Демо</span>` : ""}
+    </div>
+    ${
+      showSwitch
+        ? `<div class="seg-control">
+             <button class="seg-btn ${!isClientMode ? "active" : ""}" data-role="master">Мастер</button>
+             <button class="seg-btn ${isClientMode ? "active" : ""}" data-role="client">Клиент</button>
+           </div>`
+        : ""
+    }
+  `;
+
+  topbar.querySelectorAll("[data-role]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nextRole = btn.dataset.role;
+      state.demoRole = nextRole;
+      if (nextRole === "master") {
+        await loadBootstrap();
+        role = state.bootstrap.master ? "master" : "onboard";
+      } else {
+        await loadBootstrap();
+        role = "client";
+        clientTab = state.bootstrap.target_slug ? "book" : "search";
+      }
+      renderApp();
+    });
+  });
+}
+
+function renderTabbar() {
+  const tabbar = document.getElementById("tabbar");
+  if (role === "onboard") {
+    tabbar.classList.add("hidden");
+    return;
+  }
+  tabbar.classList.remove("hidden");
+  const items = role === "master" ? MASTER_TABS : CLIENT_TABS;
+  const current = role === "master" ? masterTab : clientTab;
+
+  tabbar.innerHTML = items
+    .map(
+      (t) => `
+      <button class="tab-btn ${t.id === current ? "active" : ""}" data-nav="${t.id}">
+        ${icon(t.iconName, 20)}
+        <span>${t.label}</span>
+      </button>
+    `
+    )
+    .join("");
+
+  tabbar.querySelectorAll("[data-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (role === "master") masterTab = btn.dataset.nav;
+      else clientTab = btn.dataset.nav;
+      renderApp();
+    });
+  });
+}
+
+function renderOnboarding(main) {
+  const niches = state.bootstrap?.niches || [];
+  const archived = state.bootstrap?.archived_master;
+  let chosenNiche = niches[0]?.key || "beauty";
+
+  main.innerHTML = `
+    <div style="margin-bottom:16px;">
+      <h1 class="page-title">Создайте кабинет</h1>
+      <p class="page-sub" style="margin-top:6px;">
+        Настроим услуги и график, чтобы клиенты могли записываться в Telegram.
+      </p>
+    </div>
+
+    ${
+      archived
+        ? `
+      <div class="panel" style="margin-bottom:14px;">
+        <div style="font-weight:700; font-size:15px;">Есть закрытый кабинет</div>
+        <div class="muted" style="font-size:13px; margin:4px 0 12px;">
+          ${esc(archived.display_name)} · ${esc(archived.business_title)}. Клиенты и история записей сохранены.
+        </div>
+        <div class="btn-row">
+          <button id="ob-restore" class="btn btn-primary btn-sm">Восстановить</button>
+          <button id="ob-back-client" class="btn btn-secondary btn-sm">В профиль</button>
+        </div>
+      </div>
+    `
+        : ""
+    }
+
+    <div class="group-label">Ваша сфера</div>
+    <div class="list-group" id="ob-niches" style="margin-bottom:14px;">
+      ${niches
+        .map(
+          (n) => `
+        <button type="button" class="list-row" data-niche="${n.key}" style="${
+            n.key === chosenNiche ? "background:var(--tint-soft);" : ""
+          }">
+          <div class="row-main">
+            <div class="row-title">${esc(cleanNicheLabel(n.label))}</div>
+          </div>
+          <span class="ob-check" style="color:var(--tint); display:${n.key === chosenNiche ? "inline-flex" : "none"};">${icon("check", 16)}</span>
+        </button>
+      `
+        )
+        .join("")}
+    </div>
+
+    <div class="panel">
+      <div class="field">
+        <label>Как вас представить клиентам</label>
+        <input id="ob-name" class="input" value="${esc(state.bootstrap?.user?.full_name || "")}" placeholder="Анна Соколова" />
+      </div>
+
+      <div class="field">
+        <label>Специализация</label>
+        <input id="ob-title" class="input" placeholder="Например: Мастер маникюра или Репетитор" />
+      </div>
+
+      <button id="ob-submit" class="btn btn-primary btn-full">Создать кабинет</button>
+    </div>
+  `;
+
+  main.querySelectorAll("[data-niche]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      chosenNiche = btn.dataset.niche;
+      main.querySelectorAll("[data-niche]").forEach((b) => {
+        const active = b.dataset.niche === chosenNiche;
+        b.style.background = active ? "var(--tint-soft)" : "transparent";
+        b.querySelector(".ob-check").style.display = active ? "inline-flex" : "none";
+      });
+    });
+  });
+
+  main.querySelector("#ob-restore")?.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/master/restore", { method: "POST", body: {} });
+      toast("Кабинет восстановлен");
+      await loadBootstrap();
+      role = "master";
+      masterTab = "profile";
+      renderApp();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  main.querySelector("#ob-back-client")?.addEventListener("click", () => {
+    role = "client";
+    clientTab = "profile";
+    renderApp();
+  });
+
+  main.querySelector("#ob-submit").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/master/onboard", {
+        method: "POST",
+        body: {
+          niche: chosenNiche,
+          display_name: main.querySelector("#ob-name").value,
+          business_title: main.querySelector("#ob-title").value,
+        },
+      });
+      toast("Кабинет создан");
+      await loadBootstrap();
+      role = "master";
+      masterTab = "bookings";
+      renderApp();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
+async function renderApp() {
+  renderTopbar();
+  renderTabbar();
+  const main = document.getElementById("main");
+
+  try {
+    if (role === "onboard") {
+      renderOnboarding(main);
+      return;
+    }
+
+    const openProSheet = (reason = "") =>
+      openProModal(reason, async () => {
+        await loadBootstrap();
+        renderApp();
+      });
+
+    state.onPaywall = openProSheet;
+
+    if (role === "master") {
+      await renderMasterTab(masterTab, main, {
+        openProSheet,
+        refreshBootstrap: loadBootstrap,
+        onPreviewAsClient: (slug) => {
+          role = "client";
+          activeSlug = slug;
+          clientTab = "book";
+          renderApp();
+        },
+        onMasterArchived: async () => {
+          await loadBootstrap();
+          role = "client";
+          clientTab = "profile";
+          renderApp();
+        },
+      });
+    } else {
+      await renderClientTab(clientTab, main, {
+        targetSlug: activeSlug,
+        onSelectMaster: (slug) => {
+          activeSlug = slug;
+          clientTab = "book";
+          renderApp();
+        },
+        onSwitchTab: (next) => {
+          clientTab = next;
+          renderApp();
+        },
+        onBooked: () => {},
+        onOpenMaster: async () => {
+          if (!state.bootstrap?.master && state.demoMode) {
+            state.demoRole = "master";
+          }
+          await loadBootstrap();
+          role = state.bootstrap?.master ? "master" : "onboard";
+          masterTab = "bookings";
+          renderApp();
+        },
+        onMasterRestored: async () => {
+          await loadBootstrap();
+          role = "master";
+          masterTab = "profile";
+          renderApp();
+        },
+        onStartOnboarding: () => {
+          role = "onboard";
+          renderApp();
+        },
+      });
+    }
+  } catch (err) {
+    main.innerHTML = `<div class="empty-state">${esc(err.message || "Ошибка загрузки")}</div>`;
+  }
+}
+
+async function boot() {
+  initTelegramSdk();
+  try {
+    const b = await loadBootstrap();
+    if (b.target_slug) {
+      role = "client";
+      clientTab = "book";
+    } else if (b.master) {
+      role = "master";
+    } else if (b.archived_master) {
+      role = "client";
+      clientTab = "profile";
+    } else if (b.client_masters?.length) {
+      role = "client";
+      clientTab = "search";
+    } else {
+      role = "onboard";
+    }
+    await renderApp();
+  } catch (err) {
+    document.getElementById("main").innerHTML = `
+      <div class="empty-state" style="margin-top:32px;">
+        <div style="font-weight:700; color:var(--ink); margin-bottom:6px;">Не удалось открыть приложение</div>
+        <div>${esc(err.message)}</div>
+      </div>
+    `;
+  }
+}
+
+boot();
