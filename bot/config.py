@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     # Telegram Mini App (Web App) server settings
     webapp_url: str = Field(default="", alias="WEBAPP_URL")
     webapp_host: str = Field(default="0.0.0.0", alias="WEBAPP_HOST")
-    webapp_port: int = Field(default=8080, alias="WEBAPP_PORT")
+    webapp_port: int = Field(default=8080, validation_alias=AliasChoices("WEBAPP_PORT", "PORT"))
     demo_mode: bool = Field(default=False, alias="DEMO_MODE")
 
     @field_validator(

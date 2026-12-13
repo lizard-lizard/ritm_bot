@@ -171,6 +171,9 @@ def create_web_app(
     async def index_page(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
 
+    async def api_health(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok"})
+
     # ------------------------------------------------------------------
     # Bootstrap & Onboarding
     # ------------------------------------------------------------------
@@ -1653,6 +1656,7 @@ def create_web_app(
 
     # Register routes
     app.router.add_get("/", index_page)
+    app.router.add_get("/health", api_health)
     app.router.add_static("/static", STATIC_DIR, show_index=False)
 
     app.router.add_get("/api/bootstrap", api_bootstrap)

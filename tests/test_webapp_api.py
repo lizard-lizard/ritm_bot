@@ -67,7 +67,17 @@ async def web_client(repo: CRMRepository, plan_guard: PlanGuard, settings: Setti
     await client.close()
 
 
-async def test_static_assets_and_bootstrap(web_client: TestClient) -> None:
+async def test_static_assets_and_bootstrap(web_client: TestClient, monkeypatch) -> None:
+    from bot.config import Settings
+
+    monkeypatch.delenv("WEBAPP_PORT", raising=False)
+    monkeypatch.setenv("PORT", "9091")
+    assert Settings(_env_file=None).webapp_port == 9091
+
+    r_health = await web_client.get("/health")
+    assert r_health.status == 200
+    assert (await r_health.json()) == {"status": "ok"}
+
     r_index = await web_client.get("/")
     assert r_index.status == 200
     assert "Ритм" in await r_index.text()
