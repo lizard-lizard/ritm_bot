@@ -6,6 +6,7 @@ import asyncio
 import calendar
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
+import hmac
 import logging
 from pathlib import Path
 import re
@@ -1673,6 +1674,76 @@ def create_web_app(
             )
         return web.json_response({"appointment": _serialize_appointment(updated)})
 
+    # ------------------------------------------------------------------
+    # Platform Owner Admin API (consumed by standalone ritm_analytics)
+    # ------------------------------------------------------------------
+
+    def _require_admin_api(request: web.Request) -> web.Response | None:
+        secret = settings.admin_api_secret.strip()
+        if not secret:
+            if settings.demo_mode:
+                return None
+            return _json_error("ADMIN_API_SECRET is not configured", status=503, code="ADMIN_DISABLED")
+        auth = request.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not token:
+            token = request.headers.get("X-Admin-Secret", "").strip()
+        if not token or not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
+            return _json_error("Unauthorized", status=401, code="UNAUTHORIZED")
+        return None
+
+    async def api_admin_overview(request: web.Request) -> web.Response:
+        err = _require_admin_api(request)
+        if err is not None:
+            return err
+        raw_days = request.query.get("days", "30")
+        try:
+            days = max(7, min(int(raw_days), 90))
+        except ValueError:
+            days = 30
+        overview = await repo.get_platform_analytics(days=days)
+        return web.json_response(overview)
+
+    async def api_admin_grant_pro(request: web.Request) -> web.Response:
+        err = _require_admin_api(request)
+        if err is not None:
+            return err
+        try:
+            master_id = int(request.match_info["id"])
+        except ValueError:
+            return _json_error("Некорректный ID мастера", status=400, code="BAD_REQUEST")
+        master = await repo.get_master_by_id(master_id)
+        if master is None:
+            return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
+        body = await _parse_json(request)
+        try:
+            days = int(body.get("days") or 30)
+        except (TypeError, ValueError):
+            return _json_error("Некорректное количество дней", status=400, code="BAD_REQUEST")
+        if days < 1 or days > 3650:
+            return _json_error("Срок Pro должен быть от 1 до 3650 дней", status=400, code="BAD_REQUEST")
+        updated = await plan_guard.grant_pro(
+            master_id,
+            days,
+            provider="admin_dashboard",
+            amount=0,
+            currency="ADMIN",
+            payload=f"admin_web:{days}",
+        )
+        if bot is not None:
+            await safe_send_message(
+                bot,
+                updated.tg_user_id,
+                f"👑 <b>Вам активирован тариф Pro на {days} дн.!</b>\nДействует до: {pro_until_str(updated)}",
+            )
+        return web.json_response(
+            {
+                "master": _serialize_master(updated),
+                "days": days,
+                "pro_until": pro_until_str(updated),
+            }
+        )
+
     # Register routes
     app.router.add_get("/", index_page)
     app.router.add_get("/favicon.ico", favicon_empty)
@@ -1735,5 +1806,7 @@ def create_web_app(
     app.router.add_post("/api/client/bookings/{id}/reschedule", api_client_reschedule)
     app.router.add_post("/api/client/bookings/{id}/review", api_client_review)
     app.router.add_post("/api/client/bookings/{id}/cancel", api_client_cancel)
+    app.router.add_get("/api/admin/overview", api_admin_overview)
+    app.router.add_post("/api/admin/masters/{id}/grant-pro", api_admin_grant_pro)
 
     return app

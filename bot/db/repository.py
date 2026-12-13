@@ -1636,3 +1636,490 @@ class CRMRepository:
         )
         rows = await cur.fetchall()
         return {int(r["appointment_id"]) for r in rows}
+
+    async def get_platform_analytics(
+        self,
+        *,
+        days: int = 30,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate platform-wide metrics across all specialists, bookings, clients, and payments."""
+        from datetime import timedelta, timezone
+
+        days = max(7, min(int(days), 90))
+        now = now_utc or utc_now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+
+        today_date = now.date()
+        period_start_date = today_date - timedelta(days=days - 1)
+        prev_start_date = period_start_date - timedelta(days=days)
+
+        period_start_dt = datetime(
+            period_start_date.year, period_start_date.month, period_start_date.day, tzinfo=timezone.utc
+        )
+        prev_start_dt = datetime(
+            prev_start_date.year, prev_start_date.month, prev_start_date.day, tzinfo=timezone.utc
+        )
+        period_start_iso = format_utc(period_start_dt)
+        prev_start_iso = format_utc(prev_start_dt)
+        active_30d_cutoff_iso = format_utc(now - timedelta(days=30))
+        active_7d_cutoff_iso = format_utc(now - timedelta(days=7))
+        now_iso = format_utc(now)
+
+        def _parse_iso_safe(value: str | None) -> datetime | None:
+            if not value:
+                return None
+            try:
+                parsed = parse_utc(value)
+                return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+
+        def _is_pro_active(m: Master) -> bool:
+            if m.plan != "pro" or not m.pro_until:
+                return False
+            until_dt = _parse_iso_safe(m.pro_until)
+            return until_dt is not None and until_dt > now
+
+        masters_all = await self.get_all_masters(include_archived=True)
+
+        # Active service counts per master
+        svc_cur = await self.conn.execute(
+            "SELECT master_id, COUNT(*) AS cnt FROM services WHERE is_active = 1 GROUP BY master_id"
+        )
+        services_by_master = {int(r["master_id"]): int(r["cnt"]) for r in await svc_cur.fetchall()}
+
+        # Client counts per master + global distinct Telegram users
+        cli_cur = await self.conn.execute(
+            "SELECT master_id, COUNT(*) AS cnt FROM clients GROUP BY master_id"
+        )
+        clients_by_master = {int(r["master_id"]): int(r["cnt"]) for r in await cli_cur.fetchall()}
+
+        cli_totals_cur = await self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_clients,
+                COUNT(DISTINCT tg_user_id) AS unique_tg_clients
+            FROM clients
+            """
+        )
+        cli_totals_row = await cli_totals_cur.fetchone()
+        total_client_records = int(cli_totals_row["total_clients"] or 0) if cli_totals_row else 0
+        unique_tg_clients = int(cli_totals_row["unique_tg_clients"] or 0) if cli_totals_row else 0
+
+        # Reviews per master + platform totals
+        rev_cur = await self.conn.execute(
+            "SELECT master_id, COUNT(*) AS cnt, AVG(rating) AS avg_rating FROM reviews GROUP BY master_id"
+        )
+        reviews_by_master: dict[int, tuple[int, float]] = {}
+        total_reviews = 0
+        rating_weighted_sum = 0.0
+        for r in await rev_cur.fetchall():
+            cnt = int(r["cnt"] or 0)
+            avg_val = float(r["avg_rating"] or 0.0)
+            reviews_by_master[int(r["master_id"])] = (cnt, avg_val)
+            total_reviews += cnt
+            rating_weighted_sum += avg_val * cnt
+        avg_platform_rating = round(rating_weighted_sum / total_reviews, 2) if total_reviews > 0 else 0.0
+
+        # Per-master appointment totals
+        appt_master_cur = await self.conn.execute(
+            """
+            SELECT
+                master_id,
+                COUNT(*) AS total_appts,
+                SUM(CASE WHEN status IN ('pending', 'confirmed') THEN 1 ELSE 0 END) AS active_upcoming,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_appts,
+                SUM(CASE WHEN status IN ('cancelled_client', 'cancelled_master', 'no_show') THEN 1 ELSE 0 END) AS cancelled_appts,
+                SUM(CASE WHEN status = 'completed' THEN COALESCE(paid_amount, price, 0) ELSE 0 END) AS gmv_total,
+                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS period_appts,
+                SUM(CASE WHEN status = 'completed' AND start_utc >= ? AND start_utc <= ? THEN COALESCE(paid_amount, price, 0) ELSE 0 END) AS period_gmv,
+                MAX(created_at) AS last_appt_created_at
+            FROM appointments
+            GROUP BY master_id
+            """,
+            (period_start_iso, period_start_iso, now_iso),
+        )
+        appts_by_master: dict[int, dict[str, Any]] = {}
+        for r in await appt_master_cur.fetchall():
+            appts_by_master[int(r["master_id"])] = {
+                "total_appts": int(r["total_appts"] or 0),
+                "active_upcoming": int(r["active_upcoming"] or 0),
+                "completed_appts": int(r["completed_appts"] or 0),
+                "cancelled_appts": int(r["cancelled_appts"] or 0),
+                "gmv_total": int(r["gmv_total"] or 0),
+                "period_appts": int(r["period_appts"] or 0),
+                "period_gmv": int(r["period_gmv"] or 0),
+                "last_appt_created_at": r["last_appt_created_at"],
+            }
+
+        # Global appointment totals (lifetime + status distribution)
+        appt_global_cur = await self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_appts,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_appts,
+                SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed_appts,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_appts,
+                SUM(CASE WHEN status IN ('cancelled_client', 'cancelled_master') THEN 1 ELSE 0 END) AS cancelled_appts,
+                SUM(CASE WHEN status = 'no_show' THEN 1 ELSE 0 END) AS no_show_appts,
+                SUM(CASE WHEN status = 'completed' THEN COALESCE(paid_amount, price, 0) ELSE 0 END) AS gmv_total
+            FROM appointments
+            """
+        )
+        ag_row = await appt_global_cur.fetchone()
+        total_bookings = int(ag_row["total_appts"] or 0) if ag_row else 0
+        completed_bookings = int(ag_row["completed_appts"] or 0) if ag_row else 0
+        cancelled_bookings = int(ag_row["cancelled_appts"] or 0) if ag_row else 0
+        no_show_bookings = int(ag_row["no_show_appts"] or 0) if ag_row else 0
+        gmv_total = int(ag_row["gmv_total"] or 0) if ag_row else 0
+        avg_ticket = round(gmv_total / completed_bookings) if completed_bookings > 0 else 0
+
+        # Prepare daily series buckets covering [period_start_date .. today_date]
+        daily_map: dict[str, dict[str, Any]] = {}
+        for idx in range(days):
+            day = period_start_date + timedelta(days=idx)
+            day_iso = day.isoformat()
+            daily_map[day_iso] = {
+                "date": day_iso,
+                "label": day.strftime("%d.%m"),
+                "bookings_created": 0,
+                "completed_count": 0,
+                "gmv": 0,
+                "new_masters": 0,
+                "pro_stars": 0,
+            }
+
+        # Windowed appointments for daily chart and prev-period deltas
+        win_appt_cur = await self.conn.execute(
+            """
+            SELECT status, price, paid_amount, start_utc, created_at
+            FROM appointments
+            WHERE created_at >= ? OR start_utc >= ?
+            """,
+            (prev_start_iso, prev_start_iso),
+        )
+        bookings_period = 0
+        bookings_prev = 0
+        gmv_period = 0
+        gmv_prev = 0
+        completed_period = 0
+        cancelled_period = 0
+
+        for r in await win_appt_cur.fetchall():
+            status = r["status"]
+            amount = int(r["paid_amount"] if r["paid_amount"] is not None else (r["price"] or 0))
+            created_dt = _parse_iso_safe(r["created_at"])
+            start_dt = _parse_iso_safe(r["start_utc"])
+
+            if created_dt is not None:
+                c_date = created_dt.date()
+                if period_start_date <= c_date <= today_date:
+                    bookings_period += 1
+                    if status in ("cancelled_client", "cancelled_master", "no_show"):
+                        cancelled_period += 1
+                    day_key = c_date.isoformat()
+                    if day_key in daily_map:
+                        daily_map[day_key]["bookings_created"] += 1
+                elif prev_start_date <= c_date < period_start_date:
+                    bookings_prev += 1
+
+            if status == "completed" and start_dt is not None:
+                s_date = start_dt.date()
+                if period_start_date <= s_date <= today_date and start_dt <= now:
+                    completed_period += 1
+                    gmv_period += amount
+                    day_key = s_date.isoformat()
+                    if day_key in daily_map:
+                        daily_map[day_key]["completed_count"] += 1
+                        daily_map[day_key]["gmv"] += amount
+                elif prev_start_date <= s_date < period_start_date:
+                    gmv_prev += amount
+
+        # Payment events (Stars / Pro grants / Trials)
+        pay_cur = await self.conn.execute(
+            """
+            SELECT
+                p.id, p.master_id, p.provider, p.amount, p.currency, p.days_granted, p.payload, p.created_at,
+                m.display_name AS master_name, m.business_title AS master_business_title, m.slug AS master_slug
+            FROM payment_events p
+            LEFT JOIN masters m ON m.id = p.master_id
+            ORDER BY p.created_at DESC
+            """
+        )
+        stars_total = 0
+        stars_period = 0
+        paid_pro_master_ids: set[int] = set()
+        recent_payments: list[dict[str, Any]] = []
+        for r in await pay_cur.fetchall():
+            currency = str(r["currency"] or "")
+            amount = int(r["amount"] or 0)
+            provider = str(r["provider"] or "")
+            c_dt = _parse_iso_safe(r["created_at"])
+            if currency == "XTR" and amount > 0:
+                stars_total += amount
+                if provider != "demo_stars":
+                    paid_pro_master_ids.add(int(r["master_id"]))
+                if c_dt is not None and period_start_date <= c_dt.date() <= today_date:
+                    stars_period += amount
+                    day_key = c_dt.date().isoformat()
+                    if day_key in daily_map:
+                        daily_map[day_key]["pro_stars"] += amount
+            if len(recent_payments) < 25:
+                recent_payments.append(
+                    {
+                        "id": int(r["id"]),
+                        "master_id": int(r["master_id"]),
+                        "master_name": r["master_name"] or "Удалённый мастер",
+                        "master_business_title": r["master_business_title"] or "",
+                        "master_slug": r["master_slug"] or "",
+                        "provider": provider,
+                        "amount": amount,
+                        "currency": currency,
+                        "days_granted": int(r["days_granted"] or 0),
+                        "payload": r["payload"] or "",
+                        "created_at": r["created_at"],
+                    }
+                )
+
+        # Recent appointments across platform
+        recent_cur = await self.conn.execute(
+            """
+            SELECT
+                a.id, a.service_name, a.price, a.paid_amount, a.status,
+                a.start_utc, a.created_at, a.payment_method,
+                c.name AS client_name,
+                m.id AS master_id, m.display_name AS master_name,
+                m.business_title AS master_business_title, m.slug AS master_slug, m.niche AS master_niche
+            FROM appointments a
+            INNER JOIN clients c ON c.id = a.client_id
+            INNER JOIN masters m ON m.id = a.master_id
+            ORDER BY a.created_at DESC
+            LIMIT 25
+            """
+        )
+        recent_appointments = [
+            {
+                "id": int(r["id"]),
+                "service_name": r["service_name"],
+                "price": int(r["price"] or 0),
+                "paid_amount": int(r["paid_amount"]) if r["paid_amount"] is not None else None,
+                "status": r["status"],
+                "start_utc": r["start_utc"],
+                "created_at": r["created_at"],
+                "payment_method": r["payment_method"],
+                "client_name": r["client_name"],
+                "master_id": int(r["master_id"]),
+                "master_name": r["master_name"],
+                "master_business_title": r["master_business_title"],
+                "master_slug": r["master_slug"],
+                "master_niche": r["master_niche"],
+            }
+            for r in await recent_cur.fetchall()
+        ]
+
+        # Aggregate master rows, active cohorts, funnel, and niche breakdown
+        active_masters_count = 0
+        accepting_masters_count = 0
+        archived_masters_count = 0
+        pro_active_count = 0
+        trial_used_count = 0
+        new_masters_period = 0
+        new_masters_prev = 0
+        active_7d_masters = 0
+        active_30d_masters = 0
+        masters_with_services = 0
+        masters_with_bookings = 0
+
+        niche_acc: dict[str, dict[str, Any]] = {
+            key: {
+                "key": key,
+                "label": preset.label,
+                "masters_count": 0,
+                "active_masters": 0,
+                "pro_count": 0,
+                "bookings_total": 0,
+                "completed_total": 0,
+                "gmv_total": 0,
+            }
+            for key, preset in NICHE_PRESETS.items()
+        }
+
+        master_rows: list[dict[str, Any]] = []
+        for m in masters_all:
+            is_pro_now = _is_pro_active(m)
+            svc_cnt = services_by_master.get(m.id, 0)
+            cli_cnt = clients_by_master.get(m.id, 0)
+            rev_cnt, rev_avg = reviews_by_master.get(m.id, (0, 0.0))
+            ap = appts_by_master.get(
+                m.id,
+                {
+                    "total_appts": 0,
+                    "active_upcoming": 0,
+                    "completed_appts": 0,
+                    "cancelled_appts": 0,
+                    "gmv_total": 0,
+                    "period_appts": 0,
+                    "period_gmv": 0,
+                    "last_appt_created_at": None,
+                },
+            )
+
+            if m.is_archived:
+                archived_masters_count += 1
+            else:
+                active_masters_count += 1
+                if m.is_accepting_bookings:
+                    accepting_masters_count += 1
+
+            if is_pro_now:
+                pro_active_count += 1
+            if m.trial_used:
+                trial_used_count += 1
+            if svc_cnt > 0:
+                masters_with_services += 1
+            if ap["total_appts"] > 0:
+                masters_with_bookings += 1
+
+            m_created_dt = _parse_iso_safe(m.created_at)
+            if m_created_dt is not None:
+                c_date = m_created_dt.date()
+                if period_start_date <= c_date <= today_date:
+                    new_masters_period += 1
+                    day_key = c_date.isoformat()
+                    if day_key in daily_map:
+                        daily_map[day_key]["new_masters"] += 1
+                elif prev_start_date <= c_date < period_start_date:
+                    new_masters_prev += 1
+
+            last_act = ap["last_appt_created_at"] or m.created_at
+            is_act_7d = (m.created_at >= active_7d_cutoff_iso) or (
+                ap["last_appt_created_at"] is not None and ap["last_appt_created_at"] >= active_7d_cutoff_iso
+            )
+            is_act_30d = (m.created_at >= active_30d_cutoff_iso) or (
+                ap["last_appt_created_at"] is not None and ap["last_appt_created_at"] >= active_30d_cutoff_iso
+            )
+            if is_act_7d and not m.is_archived:
+                active_7d_masters += 1
+            if is_act_30d and not m.is_archived:
+                active_30d_masters += 1
+
+            niche_key = m.niche if m.niche in niche_acc else "other"
+            niche_label = NICHE_PRESETS[niche_key].label if niche_key in NICHE_PRESETS else m.niche
+            nb = niche_acc[niche_key]
+            nb["masters_count"] += 1
+            if not m.is_archived:
+                nb["active_masters"] += 1
+            if is_pro_now:
+                nb["pro_count"] += 1
+            nb["bookings_total"] += ap["total_appts"]
+            nb["completed_total"] += ap["completed_appts"]
+            nb["gmv_total"] += ap["gmv_total"]
+
+            master_rows.append(
+                {
+                    "id": m.id,
+                    "tg_user_id": m.tg_user_id,
+                    "slug": m.slug,
+                    "display_name": m.display_name,
+                    "business_title": m.business_title,
+                    "niche": m.niche,
+                    "niche_label": niche_label,
+                    "timezone": m.timezone,
+                    "plan": "pro" if is_pro_now else "free",
+                    "is_pro": is_pro_now,
+                    "pro_until": m.pro_until,
+                    "trial_used": m.trial_used,
+                    "is_accepting_bookings": m.is_accepting_bookings,
+                    "is_archived": m.is_archived,
+                    "services_count": svc_cnt,
+                    "clients_count": cli_cnt,
+                    "bookings_total": ap["total_appts"],
+                    "active_upcoming": ap["active_upcoming"],
+                    "completed_total": ap["completed_appts"],
+                    "cancelled_total": ap["cancelled_appts"],
+                    "bookings_period": ap["period_appts"],
+                    "gmv_total": ap["gmv_total"],
+                    "gmv_period": ap["period_gmv"],
+                    "rating_avg": round(rev_avg, 2) if rev_cnt > 0 else None,
+                    "reviews_count": rev_cnt,
+                    "last_activity_at": last_act,
+                    "created_at": m.created_at,
+                }
+            )
+
+        master_rows.sort(
+            key=lambda x: (x["gmv_period"], x["bookings_period"], x["gmv_total"], x["bookings_total"]),
+            reverse=True,
+        )
+
+        total_masters = len(masters_all)
+        pro_conversion_pct = round((pro_active_count / active_masters_count) * 100, 1) if active_masters_count > 0 else 0.0
+        cancellation_rate_pct = (
+            round(((cancelled_bookings + no_show_bookings) / total_bookings) * 100, 1) if total_bookings > 0 else 0.0
+        )
+
+        def _delta_pct(curr: int, prev: int) -> float | None:
+            if prev <= 0:
+                return 100.0 if curr > 0 else 0.0
+            return round(((curr - prev) / prev) * 100, 1)
+
+        niche_breakdown = []
+        for nb in niche_acc.values():
+            nb["share_pct"] = round((nb["masters_count"] / total_masters) * 100, 1) if total_masters > 0 else 0.0
+            niche_breakdown.append(nb)
+        niche_breakdown.sort(key=lambda x: (x["masters_count"], x["gmv_total"]), reverse=True)
+
+        funnel = [
+            {"key": "registered", "label": "Регистрация мастера", "count": total_masters},
+            {"key": "active_cabinet", "label": "Активный профиль", "count": active_masters_count},
+            {"key": "with_services", "label": "Добавил услуги", "count": masters_with_services},
+            {"key": "with_bookings", "label": "Есть записи", "count": masters_with_bookings},
+            {"key": "pro_active", "label": "Тариф Pro сейчас", "count": pro_active_count},
+        ]
+
+        return {
+            "generated_at": now_iso,
+            "days": days,
+            "kpis": {
+                "total_masters": total_masters,
+                "active_masters": active_masters_count,
+                "accepting_masters": accepting_masters_count,
+                "archived_masters": archived_masters_count,
+                "active_7d_masters": active_7d_masters,
+                "active_30d_masters": active_30d_masters,
+                "new_masters_period": new_masters_period,
+                "new_masters_delta_pct": _delta_pct(new_masters_period, new_masters_prev),
+                "pro_active": pro_active_count,
+                "paid_pro_masters": len(paid_pro_master_ids),
+                "trial_used_count": trial_used_count,
+                "pro_conversion_pct": pro_conversion_pct,
+                "total_client_records": total_client_records,
+                "unique_tg_clients": unique_tg_clients,
+                "total_bookings": total_bookings,
+                "completed_bookings": completed_bookings,
+                "cancelled_bookings": cancelled_bookings,
+                "no_show_bookings": no_show_bookings,
+                "cancellation_rate_pct": cancellation_rate_pct,
+                "bookings_period": bookings_period,
+                "bookings_delta_pct": _delta_pct(bookings_period, bookings_prev),
+                "completed_period": completed_period,
+                "gmv_total": gmv_total,
+                "gmv_period": gmv_period,
+                "gmv_delta_pct": _delta_pct(gmv_period, gmv_prev),
+                "avg_ticket": avg_ticket,
+                "stars_total": stars_total,
+                "stars_period": stars_period,
+                "avg_rating": avg_platform_rating,
+                "total_reviews": total_reviews,
+            },
+            "daily_series": list(daily_map.values()),
+            "niche_breakdown": niche_breakdown,
+            "funnel": funnel,
+            "masters": master_rows,
+            "recent_payments": recent_payments,
+            "recent_appointments": recent_appointments,
+        }

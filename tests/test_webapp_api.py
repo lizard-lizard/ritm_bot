@@ -540,3 +540,124 @@ async def test_master_lifecycle_pause_change_niche_archive_and_restore(web_clien
 
     r_pub_ok = await web_client.get("/api/public/master/anna_nails", headers=h_client)
     assert r_pub_ok.status == 200
+
+
+async def test_admin_analytics_api_auth_and_metrics(
+    repo: CRMRepository, plan_guard: PlanGuard, settings: Settings
+) -> None:
+    await seed_demo_data(repo, plan_guard)
+
+    # 1. Production mode without ADMIN_API_SECRET disables admin endpoints (503)
+    unconfigured_settings = settings.model_copy(update={"demo_mode": False, "admin_api_secret": ""})
+    app_disabled = create_web_app(repo=repo, settings=unconfigured_settings, plan_guard=plan_guard, bot=None)
+    client_disabled = TestClient(TestServer(app_disabled))
+    await client_disabled.start_server()
+    try:
+        r_503 = await client_disabled.get("/api/admin/overview")
+        assert r_503.status == 503
+        assert (await r_503.json())["code"] == "ADMIN_DISABLED"
+    finally:
+        await client_disabled.close()
+
+    # 2. Configured secret enforces Bearer auth and returns platform analytics + grants Pro
+    prod_settings = settings.model_copy(update={"demo_mode": False, "admin_api_secret": "super-secret-xyz"})
+    app_prod = create_web_app(repo=repo, settings=prod_settings, plan_guard=plan_guard, bot=None)
+    client = TestClient(TestServer(app_prod))
+    await client.start_server()
+    try:
+        assert (await client.get("/api/admin/overview")).status == 401
+        assert (
+            await client.get("/api/admin/overview", headers={"Authorization": "Bearer wrong-token"})
+        ).status == 401
+
+        auth_headers = {"Authorization": "Bearer super-secret-xyz"}
+        r_ok = await client.get("/api/admin/overview?days=14", headers=auth_headers)
+        assert r_ok.status == 200
+        data = await r_ok.json()
+        assert data["days"] == 14
+        assert len(data["daily_series"]) == 14
+        assert data["kpis"]["total_masters"] >= 1
+        assert data["kpis"]["total_bookings"] >= 1
+        assert len(data["funnel"]) == 5
+        assert len(data["niche_breakdown"]) >= 3
+        assert len(data["masters"]) >= 1
+
+        # Grant Pro via admin API to a master
+        target_master_id = data["masters"][0]["id"]
+        r_grant = await client.post(
+            f"/api/admin/masters/{target_master_id}/grant-pro",
+            headers=auth_headers,
+            json={"days": 45},
+        )
+        assert r_grant.status == 200
+        grant_payload = await r_grant.json()
+        assert grant_payload["days"] == 45
+        assert grant_payload["master"]["is_pro"] is True
+
+        # Confirm event is reflected in overview
+        r_after = await client.get("/api/admin/overview?days=14", headers=auth_headers)
+        after_data = await r_after.json()
+        assert any(p["provider"] == "admin_dashboard" and p["days_granted"] == 45 for p in after_data["recent_payments"])
+    finally:
+        await client.close()
+
+
+async def test_standalone_analytics_site_auth_and_proxy(
+    repo: CRMRepository, plan_guard: PlanGuard, settings: Settings
+) -> None:
+    from analytics_site.server import create_analytics_app
+
+    await seed_demo_data(repo, plan_guard)
+    bot_settings = settings.model_copy(update={"demo_mode": False, "admin_api_secret": "proxy-secret-123"})
+    bot_app = create_web_app(repo=repo, settings=bot_settings, plan_guard=plan_guard, bot=None)
+    bot_server = TestServer(bot_app)
+    await bot_server.start_server()
+
+    analytics_app = create_analytics_app(
+        upstream_url=str(bot_server.make_url("")).rstrip("/"),
+        admin_api_secret="proxy-secret-123",
+        dashboard_password="owner-pass-789",
+    )
+    client = TestClient(TestServer(analytics_app))
+    await client.start_server()
+    try:
+        r_home = await client.get("/")
+        assert r_home.status == 200
+        assert "Ритм" in await r_home.text()
+
+        r_health = await client.get("/health")
+        assert r_health.status == 200
+        assert (await r_health.json())["service"] == "ritm_analytics"
+
+        r_me_unauth = await client.get("/api/auth/me")
+        assert (await r_me_unauth.json())["authenticated"] is False
+
+        assert (await client.get("/api/analytics")).status == 401
+
+        r_bad_login = await client.post("/api/auth/login", json={"password": "wrong"})
+        assert r_bad_login.status == 401
+
+        r_login = await client.post("/api/auth/login", json={"password": "owner-pass-789"})
+        assert r_login.status == 200
+
+        r_me_auth = await client.get("/api/auth/me")
+        assert (await r_me_auth.json())["authenticated"] is True
+
+        r_data = await client.get("/api/analytics?days=7")
+        assert r_data.status == 200
+        payload = await r_data.json()
+        assert payload["days"] == 7
+        assert len(payload["daily_series"]) == 7
+        assert payload["kpis"]["total_masters"] >= 1
+
+        target_id = payload["masters"][0]["id"]
+        r_grant = await client.post(f"/api/masters/{target_id}/grant-pro", json={"days": 14})
+        assert r_grant.status == 200
+        assert (await r_grant.json())["master"]["is_pro"] is True
+
+        r_logout = await client.post("/api/auth/logout", json={})
+        assert r_logout.status == 200
+        assert (await client.get("/api/analytics")).status == 401
+    finally:
+        await client.close()
+        await bot_server.close()

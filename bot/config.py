@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     bot_token: str = Field(default="", alias="BOT_TOKEN")
     db_path: str = Field(default="data/crm.db", alias="DB_PATH")
     admin_ids_raw: str = Field(default="", alias="ADMIN_IDS")
+    admin_api_secret: str = Field(default="", alias="ADMIN_API_SECRET")
 
     pro_price_stars: int = Field(default=150, alias="PRO_PRICE_STARS")
     pro_price_rub: int = Field(default=299, alias="PRO_PRICE_RUB")
