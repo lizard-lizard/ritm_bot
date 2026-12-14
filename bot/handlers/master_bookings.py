@@ -477,6 +477,11 @@ async def _show_manual_dates(callback: CallbackQuery, master: Master, service_id
             statuses=("pending", "confirmed"),
         )
     ]
+    ext_events = await repo.list_external_calendar_events(
+        master.id,
+        start_from_utc=now_dt - timedelta(days=1),
+        start_to_utc=now_dt + timedelta(days=16),
+    )
     dates = get_available_dates(
         master=master,
         working_hours=wh,
@@ -485,6 +490,7 @@ async def _show_manual_dates(callback: CallbackQuery, master: Master, service_id
         duration_min=svc.duration_min,
         days_ahead=14,
         now_utc=now_dt,
+        external_events=ext_events,
     )
     if not dates:
         await safe_edit_text(
@@ -551,6 +557,11 @@ async def cb_manual_pick_date(callback: CallbackQuery, callback_data: BookingCB,
             statuses=("pending", "confirmed"),
         )
     ]
+    ext_events = await repo.list_external_calendar_events(
+        master.id,
+        start_from_utc=s_utc - timedelta(hours=12),
+        start_to_utc=e_utc + timedelta(hours=12),
+    )
     slots = get_available_slots(
         master=master,
         working_hours=wh,
@@ -558,6 +569,7 @@ async def cb_manual_pick_date(callback: CallbackQuery, callback_data: BookingCB,
         appointments=appts,
         target_date=target_date,
         duration_min=svc.duration_min,
+        external_events=ext_events,
     )
     if not slots:
         await callback.answer("Свободных окон на эту дату уже нет", show_alert=True)

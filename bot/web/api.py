@@ -25,6 +25,17 @@ from bot.services.analytics import (
     get_basic_stats,
     get_pro_stats,
 )
+from bot.services.calendar_sync import (
+    build_client_event_ics,
+    build_google_calendar_event_url,
+    build_master_calendar_urls,
+    build_master_ics_feed,
+    normalize_ics_url,
+    sign_event_ics_token,
+    sync_master_external_calendar,
+    validate_public_ics_host,
+    verify_event_ics_token,
+)
 from bot.services.freemium import PlanGuard, is_pro, pro_until_str
 from bot.services.moderation import (
     REPORT_REASONS,
@@ -157,7 +168,7 @@ def create_web_app(
     async def perf_middleware(request: web.Request, handler) -> web.StreamResponse:
         response = await handler(request)
         path = request.path
-        if path == "/":
+        if path == "/" or path == "/promo":
             response.headers["Cache-Control"] = "no-cache"
         elif path.startswith("/static/"):
             response.headers["Cache-Control"] = (
@@ -170,6 +181,7 @@ def create_web_app(
         if response.status == 200 and "gzip" in accept_enc and ctype != "image/png":
             if (
                 path == "/"
+                or path == "/promo"
                 or path.startswith("/api/")
                 or path.endswith((".js", ".css", ".html", ".svg", ".json"))
             ):
@@ -255,8 +267,139 @@ def create_web_app(
     # Static UI
     # ------------------------------------------------------------------
 
+    def _calendar_secret() -> str:
+        return settings.bot_token or "ritm-demo-secret"
+
+    def _enrich_client_calendar_urls(item: dict[str, Any], detail: AppointmentDetail, request: web.Request) -> dict[str, Any]:
+        if detail.appointment.status in ("pending", "confirmed"):
+            base = _effective_webapp_base(request)
+            sig = sign_event_ics_token(detail.appointment.id, _calendar_secret())
+            item["calendar_google_url"] = build_google_calendar_event_url(detail)
+            item["calendar_ics_url"] = f"{base}/cal/event/{detail.appointment.id}.ics?sig={sig}" if base else ""
+        else:
+            item["calendar_google_url"] = ""
+            item["calendar_ics_url"] = ""
+        return item
+
     async def index_page(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
+
+    async def promo_page(request: web.Request) -> web.Response:
+        raw_src = (request.query.get("src") or "promo").strip().lower()
+        clean_src = re.sub(r"[^a-z0-9_-]+", "", raw_src)[:32] or "promo"
+        bot_username = await _get_bot_username()
+        base = _effective_webapp_base(request)
+        if bot_username:
+            cta_url = f"https://t.me/{bot_username}?start=src_{clean_src}"
+        else:
+            cta_url = f"{base}/?src={clean_src}" if base else f"/?src={clean_src}"
+        canonical = f"{base}/promo" if base else "/promo"
+        qr_svg = render_qr_svg(cta_url, style="rounded", include_brand=True)
+        html_tpl = (STATIC_DIR / "promo.html").read_text(encoding="utf-8")
+        rendered = (
+            html_tpl.replace("{{CTA_URL}}", esc(cta_url))
+            .replace("{{CANONICAL_URL}}", esc(canonical))
+            .replace("{{QR_SVG}}", qr_svg)
+        )
+        return web.Response(text=rendered, content_type="text/html", charset="utf-8")
+
+    async def cal_master_ics_feed(request: web.Request) -> web.Response:
+        token = (request.match_info.get("token") or "").strip()
+        master = await repo.get_master_by_calendar_token(token)
+        if master is None:
+            return web.Response(text="Calendar not found", status=404)
+        now_dt = utc_now()
+        appts = await repo.list_master_appointments(
+            master.id,
+            start_from_utc=now_dt - timedelta(days=30),
+            start_to_utc=now_dt + timedelta(days=180),
+            statuses=("pending", "confirmed", "completed"),
+        )
+        ics_body = build_master_ics_feed(master, appts)
+        return web.Response(
+            text=ics_body,
+            headers={
+                "Content-Type": "text/calendar; charset=utf-8",
+                "Content-Disposition": f'inline; filename="ritm_{master.slug}.ics"',
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
+
+    async def cal_master_subscribe_page(request: web.Request) -> web.Response:
+        token = (request.match_info.get("token") or "").strip()
+        master = await repo.get_master_by_calendar_token(token)
+        if master is None:
+            return web.Response(text="Calendar not found", status=404)
+        urls = build_master_calendar_urls(master, webapp_base=_effective_webapp_base(request))
+        webcal_url = esc(urls["webcal_url"])
+        google_url = esc(urls["google_add_url"])
+        https_url = esc(urls["https_url"])
+        page_html = f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Подключение календаря — Ритм</title>
+  <style>
+    body {{
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      background: #f5f5f7; color: #111113; display: flex; min-height: 100vh;
+      align-items: center; justify-content: center; padding: 20px;
+    }}
+    .card {{
+      background: #fff; border: 0.5px solid rgba(17,17,19,.1); border-radius: 18px;
+      padding: 26px 22px; max-width: 390px; width: 100%; text-align: center;
+      box-shadow: 0 8px 24px rgba(0,0,0,.05);
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 20px; letter-spacing: -0.02em; }}
+    p {{ margin: 0 0 18px; font-size: 14px; color: #6e6e73; line-height: 1.45; }}
+    .btn {{
+      display: block; text-decoration: none; padding: 12px 16px; border-radius: 11px;
+      font-size: 15px; font-weight: 600; margin-bottom: 10px;
+    }}
+    .primary {{ background: #111113; color: #fff; }}
+    .secondary {{ background: #f2f2f7; color: #111113; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Календарь Ритм</h1>
+    <p>Подключение расписания <b>{esc(master.display_name)}</b> к Apple или Google Календарю.</p>
+    <a class="btn primary" href="{webcal_url}">Открыть в Apple Календаре</a>
+    <a class="btn secondary" href="{google_url}">Добавить в Google Календарь</a>
+    <a class="btn secondary" href="{https_url}">Скачать .ics файл</a>
+  </div>
+  <script>
+    setTimeout(function () {{
+      if (/iPhone|iPad|iPod|Macintosh/i.test(navigator.userAgent)) {{
+        window.location.href = "{webcal_url}";
+      }}
+    }}, 250);
+  </script>
+</body>
+</html>"""
+        return web.Response(text=page_html, content_type="text/html", charset="utf-8")
+
+    async def cal_client_event_ics(request: web.Request) -> web.Response:
+        raw_id = request.match_info.get("id") or ""
+        if not raw_id.isdigit():
+            return web.Response(text="Invalid event id", status=400)
+        appt_id = int(raw_id)
+        sig = (request.query.get("sig") or "").strip()
+        if not verify_event_ics_token(appt_id, sig, _calendar_secret()):
+            return web.Response(text="Forbidden", status=403)
+        detail = await repo.get_appointment_detail(appt_id)
+        if detail is None:
+            return web.Response(text="Event not found", status=404)
+        ics_body = build_client_event_ics(detail)
+        return web.Response(
+            text=ics_body,
+            headers={
+                "Content-Type": "text/calendar; charset=utf-8",
+                "Content-Disposition": f'inline; filename="ritm_visit_{appt_id}.ics"',
+                "Cache-Control": "private, max-age=300",
+            },
+        )
 
     async def favicon_empty(_request: web.Request) -> web.Response:
         return web.Response(status=204)
@@ -277,16 +420,26 @@ def create_web_app(
 
         slug_param = (request.query.get("slug") or "").strip()
         service_id_param: int | None = None
+        acquisition_source: str | None = None
         raw_svc_q = (request.query.get("service_id") or "").strip()
         if raw_svc_q.isdigit() and int(raw_svc_q) > 0:
             service_id_param = int(raw_svc_q)
 
+        raw_src_q = (request.query.get("src") or "").strip().lower()
+        if raw_src_q:
+            acquisition_source = re.sub(r"[^a-z0-9_-]+", "", raw_src_q)[:32] or None
+
         if user.start_param:
-            p_slug, p_svc_id = parse_booking_start_param(user.start_param)
-            if not slug_param and p_slug:
-                slug_param = p_slug
-            if service_id_param is None and p_svc_id is not None:
-                service_id_param = p_svc_id
+            if user.start_param.startswith("src_"):
+                cleaned_s = re.sub(r"[^a-z0-9_-]+", "", user.start_param[4:].strip().lower())[:32]
+                if cleaned_s:
+                    acquisition_source = cleaned_s
+            else:
+                p_slug, p_svc_id = parse_booking_start_param(user.start_param)
+                if not slug_param and p_slug:
+                    slug_param = p_slug
+                if service_id_param is None and p_svc_id is not None:
+                    service_id_param = p_svc_id
 
         usage = None
         if master is not None:
@@ -309,6 +462,7 @@ def create_web_app(
                 "client_masters": [_serialize_master(m) for m in client_masters],
                 "target_slug": slug_param or None,
                 "target_service_id": service_id_param,
+                "acquisition_source": acquisition_source,
                 "demo_mode": settings.demo_mode,
                 "bot_username": bot_username,
                 "webapp_url": settings.webapp_url,
@@ -367,6 +521,7 @@ def create_web_app(
         if mod_err is not None:
             return mod_err
 
+        acquisition_source = str(body.get("acquisition_source") or "").strip().lower()[:32]
         master = await repo.create_master(
             tg_user_id=user.tg_user_id,
             display_name=display_name,
@@ -375,6 +530,7 @@ def create_web_app(
             bio=bio,
             timezone_name=tz_name,
             add_starter_services=True,
+            acquisition_source=acquisition_source,
         )
         bot_username = await _get_bot_username()
         links = build_booking_links(
@@ -1027,6 +1183,99 @@ def create_web_app(
     # Appointments (Master)
     # ------------------------------------------------------------------
 
+    async def api_master_calendar_sync_get(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        urls = build_master_calendar_urls(master, webapp_base=_effective_webapp_base(request))
+        events_count = await repo.count_external_calendar_events(master.id)
+        return web.json_response(
+            {
+                "export": urls,
+                "external": {
+                    "url": master.external_ics_url,
+                    "synced_at": master.external_ics_synced_at,
+                    "error": master.external_ics_error,
+                    "events_count": events_count,
+                },
+            }
+        )
+
+    async def api_master_calendar_token_rotate(request: web.Request) -> web.Response:
+        _, master = await _require_master(request)
+        updated = await repo.rotate_master_calendar_token(master.id)
+        assert updated is not None
+        urls = build_master_calendar_urls(updated, webapp_base=_effective_webapp_base(request))
+        return web.json_response({"export": urls})
+
+    async def api_master_calendar_external_put(request: web.Request) -> web.Response:
+        user, master = await _require_master(request)
+        rate_err = _check_rate("cal_sync", user.tg_user_id, 15, 600)
+        if rate_err is not None:
+            return rate_err
+        body = await _parse_json(request)
+        raw_url = str(body.get("url") or "").strip()
+        if not raw_url:
+            await repo.clear_external_calendar_events(master.id)
+            updated = await repo.update_master_external_ics(master.id, url="", clear_synced=True, error="")
+            assert updated is not None
+            return web.json_response(
+                {
+                    "ok": True,
+                    "external": {
+                        "url": "",
+                        "synced_at": None,
+                        "error": "",
+                        "events_count": 0,
+                    },
+                }
+            )
+        ok_url, norm_url, url_err = normalize_ics_url(raw_url)
+        if not ok_url:
+            return _json_error(url_err, status=400, code="INVALID_ICS_URL")
+        ok_host, host_err = await validate_public_ics_host(norm_url)
+        if not ok_host:
+            return _json_error(host_err, status=400, code="INVALID_ICS_URL")
+
+        updated = await repo.update_master_external_ics(master.id, url=norm_url, error="")
+        assert updated is not None
+        ok_sync, count, sync_err = await sync_master_external_calendar(repo, updated)
+        fresh = await repo.get_master_by_id(master.id)
+        assert fresh is not None
+        return web.json_response(
+            {
+                "ok": ok_sync,
+                "error": sync_err,
+                "external": {
+                    "url": fresh.external_ics_url,
+                    "synced_at": fresh.external_ics_synced_at,
+                    "error": fresh.external_ics_error,
+                    "events_count": count if ok_sync else await repo.count_external_calendar_events(master.id),
+                },
+            }
+        )
+
+    async def api_master_calendar_external_sync(request: web.Request) -> web.Response:
+        user, master = await _require_master(request)
+        rate_err = _check_rate("cal_sync", user.tg_user_id, 10, 600)
+        if rate_err is not None:
+            return rate_err
+        if not master.external_ics_url:
+            return _json_error("Сначала укажите ссылку на внешний календарь", status=400)
+        ok_sync, count, sync_err = await sync_master_external_calendar(repo, master)
+        fresh = await repo.get_master_by_id(master.id)
+        assert fresh is not None
+        return web.json_response(
+            {
+                "ok": ok_sync,
+                "error": sync_err,
+                "external": {
+                    "url": fresh.external_ics_url,
+                    "synced_at": fresh.external_ics_synced_at,
+                    "error": fresh.external_ics_error,
+                    "events_count": count if ok_sync else await repo.count_external_calendar_events(master.id),
+                },
+            }
+        )
+
     async def api_master_appointments(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
         tab = request.query.get("tab", "today")
@@ -1215,7 +1464,9 @@ def create_web_app(
                 updated.client_tg_user_id,
                 f"✅ <b>Запись подтверждена!</b>\n\n👩‍💼 {esc(updated.master_name)} ждёт вас {dt_str}\n💼 {esc(updated.appointment.service_name)}",
             )
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     async def api_master_appointment_complete(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
@@ -1235,7 +1486,9 @@ def create_web_app(
             return _json_error("Сумма оплаты не может быть отрицательной")
         updated = await repo.complete_and_pay_appointment(appt_id, payment_method=method, paid_amount=paid_amount)
         assert updated is not None
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     async def api_master_appointment_reschedule(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
@@ -1280,7 +1533,9 @@ def create_web_app(
                 f"💼 {esc(updated.appointment.service_name)}\n"
                 f"🕒 Новое время: <b>{dt_str}</b>",
             )
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     async def api_master_free_windows(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
@@ -1302,6 +1557,11 @@ def create_web_app(
                 master.id, start_from_utc=now_dt - timedelta(days=1), statuses=("pending", "confirmed")
             )
         ]
+        ext_events = await repo.list_external_calendar_events(
+            master.id,
+            start_from_utc=now_dt - timedelta(days=1),
+            start_to_utc=now_dt + timedelta(days=days_ahead + 2),
+        )
 
         day_rows: list[dict[str, Any]] = []
         text_lines = [f"Свободные окошки ({master.business_title} — {svc.name}, {svc.price} ₽):"]
@@ -1315,6 +1575,7 @@ def create_web_app(
                 target_date=d,
                 duration_min=svc.duration_min,
                 now_utc=now_dt,
+                external_events=ext_events,
             )
             if not slots:
                 continue
@@ -1364,7 +1625,9 @@ def create_web_app(
                 updated.client_tg_user_id,
                 f"🚫 <b>Мастер отменил запись</b>\n\n👩‍💼 {esc(updated.master_name)}\n💼 {esc(updated.appointment.service_name)} · {dt_str}",
             )
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     async def api_master_appointment_noshow(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
@@ -1374,7 +1637,9 @@ def create_web_app(
             return _json_error("Запись не найдена", status=404, code="NOT_FOUND")
         updated = await repo.update_appointment_status(appt_id, "no_show")
         assert updated is not None
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     async def api_master_appointment_note(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
@@ -1385,7 +1650,9 @@ def create_web_app(
         body = await _parse_json(request)
         updated = await repo.update_appointment_note(appt_id, str(body.get("master_note") or "")[:500])
         assert updated is not None
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     # ------------------------------------------------------------------
     # Clients (Master)
@@ -1771,6 +2038,11 @@ def create_web_app(
         ]
         days_raw = (request.query.get("days") or "35").strip()
         days_ahead = max(1, min(60, int(days_raw))) if days_raw.isdigit() else 35
+        ext_events = await repo.list_external_calendar_events(
+            master.id,
+            start_from_utc=now_dt - timedelta(days=1),
+            start_to_utc=now_dt + timedelta(days=days_ahead + 2),
+        )
         dates = get_available_dates(
             master=master,
             working_hours=wh,
@@ -1779,6 +2051,7 @@ def create_web_app(
             duration_min=svc.duration_min,
             days_ahead=days_ahead,
             now_utc=now_dt,
+            external_events=ext_events,
         )
         return web.json_response(
             {"dates": [{"date": d.isoformat(), "slots_count": cnt} for d, cnt in dates]}
@@ -1816,6 +2089,11 @@ def create_web_app(
                 statuses=("pending", "confirmed"),
             )
         ]
+        ext_events = await repo.list_external_calendar_events(
+            master.id,
+            start_from_utc=s_utc - timedelta(hours=12),
+            start_to_utc=e_utc + timedelta(hours=12),
+        )
         slots = get_available_slots(
             master=master,
             working_hours=wh,
@@ -1823,6 +2101,7 @@ def create_web_app(
             appointments=appts,
             target_date=target_date,
             duration_min=svc.duration_min,
+            external_events=ext_events,
         )
         return web.json_response({"slots": slots})
 
@@ -1917,6 +2196,18 @@ def create_web_app(
         end_utc = start_utc + timedelta(minutes=svc.duration_min)
         status = "confirmed" if master.auto_confirm else "pending"
 
+        ext_conflicts = await repo.list_external_calendar_events(
+            master.id,
+            start_from_utc=start_utc,
+            start_to_utc=end_utc,
+        )
+        if ext_conflicts:
+            return _json_error(
+                "Это время занято в личном календаре мастера. Выберите другое окно.",
+                status=409,
+                code="SLOT_CONFLICT",
+            )
+
         try:
             appt = await repo.create_appointment(
                 master_id=master.id,
@@ -1936,6 +2227,7 @@ def create_web_app(
 
         detail = await repo.get_appointment_detail(appt.id)
         assert detail is not None
+        serialized_appt = _enrich_client_calendar_urls(_serialize_appointment(detail), detail, request)
         if bot:
             dt_str = format_local_dt(appt.start_utc, master.timezone)
             await safe_send_message(
@@ -1947,12 +2239,18 @@ def create_web_app(
                     inline_keyboard=[[InlineKeyboardButton(text="📋 Открыть запись", callback_data=f"bk:view:{appt.id}:today")]]
                 ),
             )
+            cal_row: list[InlineKeyboardButton] = []
+            if serialized_appt["calendar_google_url"]:
+                cal_row.append(InlineKeyboardButton(text="📅 Google Календарь", url=serialized_appt["calendar_google_url"]))
+            if serialized_appt["calendar_ics_url"]:
+                cal_row.append(InlineKeyboardButton(text="🍏 Apple Календарь", url=serialized_appt["calendar_ics_url"]))
             await safe_send_message(
                 bot,
                 user.tg_user_id,
                 f"🎉 <b>Вы записаны!</b>\n\n👩‍💼 {esc(master.display_name)}\n💼 {esc(svc.name)} — {svc.price} ₽\n🕒 {dt_str}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[cal_row]) if cal_row else None,
             )
-        return web.json_response({"appointment": _serialize_appointment(detail)}, status=201)
+        return web.json_response({"appointment": serialized_appt}, status=201)
 
     async def api_client_bookings(request: web.Request) -> web.Response:
         user = resolve_request_user(request, settings)
@@ -1975,7 +2273,7 @@ def create_web_app(
             item["cancel_limit_hours"] = limit_h
             item["has_review"] = d.appointment.id in reviewed_ids
             item["can_review"] = d.appointment.status == "completed" and not item["has_review"]
-            return item
+            return _enrich_client_calendar_urls(item, d, request)
 
         return web.json_response(
             {
@@ -2022,6 +2320,11 @@ def create_web_app(
             )
             if x.appointment.id != appt_id
         ]
+        ext_events = await repo.list_external_calendar_events(
+            master.id,
+            start_from_utc=s_utc - timedelta(hours=12),
+            start_to_utc=e_utc + timedelta(hours=12),
+        )
         avail = get_available_slots(
             master=master,
             working_hours=wh,
@@ -2029,6 +2332,7 @@ def create_web_app(
             appointments=appts,
             target_date=target_date,
             duration_min=detail.appointment.duration_min,
+            external_events=ext_events,
         )
         if hhmm not in avail:
             return _json_error("Выбранное время уже занято или недоступно", status=409, code="SLOT_CONFLICT")
@@ -2055,7 +2359,9 @@ def create_web_app(
                 f"🔄 <b>Клиент перенёс запись (через Mini App)</b>\n\n"
                 f"👤 {esc(updated.client_name)}\n💼 {esc(updated.appointment.service_name)} · {dt_str}",
             )
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     async def api_client_review(request: web.Request) -> web.Response:
         user = resolve_request_user(request, settings)
@@ -2116,7 +2422,9 @@ def create_web_app(
                 updated.master_tg_user_id,
                 f"❌ <b>Клиент отменил запись (через Mini App)</b>\n\n👤 {esc(updated.client_name)}\n💼 {esc(updated.appointment.service_name)} · {dt_str}",
             )
-        return web.json_response({"appointment": _serialize_appointment(updated)})
+        return web.json_response(
+            {"appointment": _enrich_client_calendar_urls(_serialize_appointment(updated), updated, request)}
+        )
 
     # ------------------------------------------------------------------
     # Platform Owner Admin API (consumed by standalone ritm_analytics)
@@ -2400,6 +2708,10 @@ def create_web_app(
 
     # Register routes
     app.router.add_get("/", index_page)
+    app.router.add_get("/promo", promo_page)
+    app.router.add_get("/cal/event/{id}.ics", cal_client_event_ics)
+    app.router.add_get("/cal/{token}/subscribe", cal_master_subscribe_page)
+    app.router.add_get("/cal/{token}.ics", cal_master_ics_feed)
     app.router.add_get("/favicon.ico", favicon_empty)
     app.router.add_get("/health", api_health)
     app.router.add_static("/static", STATIC_DIR, show_index=False)
@@ -2428,6 +2740,10 @@ def create_web_app(
 
     app.router.add_get("/api/master/appointments", api_master_appointments)
     app.router.add_get("/api/master/calendar", api_master_calendar)
+    app.router.add_get("/api/master/calendar/sync", api_master_calendar_sync_get)
+    app.router.add_post("/api/master/calendar/token/rotate", api_master_calendar_token_rotate)
+    app.router.add_put("/api/master/calendar/external", api_master_calendar_external_put)
+    app.router.add_post("/api/master/calendar/external/sync", api_master_calendar_external_sync)
     app.router.add_get("/api/master/free-windows", api_master_free_windows)
     app.router.add_post("/api/master/appointments", api_master_appointment_create)
     app.router.add_post("/api/master/appointments/{id}/confirm", api_master_appointment_confirm)

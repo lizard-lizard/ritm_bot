@@ -100,10 +100,26 @@ def client_my_bookings_kb(
     return kb.as_markup()
 
 
-def client_booking_detail_kb(detail: AppointmentDetail, can_cancel: bool) -> InlineKeyboardMarkup:
+def client_booking_detail_kb(
+    detail: AppointmentDetail,
+    can_cancel: bool,
+    *,
+    google_cal_url: str = "",
+    apple_cal_url: str = "",
+) -> InlineKeyboardMarkup:
     a = detail.appointment
     kb = InlineKeyboardBuilder()
+    rows: list[int] = []
     if a.status in ("pending", "confirmed"):
+        cal_btns = 0
+        if google_cal_url:
+            kb.button(text="📅 Google Календарь", url=google_cal_url)
+            cal_btns += 1
+        if apple_cal_url:
+            kb.button(text="🍏 Apple Календарь", url=apple_cal_url)
+            cal_btns += 1
+        if cal_btns:
+            rows.append(cal_btns)
         if can_cancel:
             kb.button(
                 text="🔄 Перенести запись",
@@ -113,11 +129,14 @@ def client_booking_detail_kb(detail: AppointmentDetail, can_cancel: bool) -> Inl
                 text="❌ Отменить запись",
                 callback_data=ClientFlowCB(action="can", m_id=a.master_id, s_id=a.service_id, arg=str(a.id)),
             )
+            rows.extend([1, 1])
     else:
         kb.button(
             text="🔁 Записаться снова",
             callback_data=ClientFlowCB(action="card", m_id=a.master_id),
         )
+        rows.append(1)
     kb.button(text="◀️ Мои записи", callback_data=ClientFlowCB(action="my"))
-    kb.adjust(1)
+    rows.append(1)
+    kb.adjust(*rows)
     return kb.as_markup()

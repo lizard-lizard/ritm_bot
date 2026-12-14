@@ -14,6 +14,7 @@ from bot.db.models import (
     BlockedSlot,
     Client,
     ClientWithStats,
+    ExternalCalendarEvent,
     Master,
     PaymentEvent,
     Review,
@@ -101,6 +102,11 @@ def _row_to_master(row: aiosqlite.Row) -> Master:
         is_banned=bool(row["is_banned"]) if "is_banned" in keys else False,
         ban_reason=str(row["ban_reason"] or "") if "ban_reason" in keys else "",
         banned_at=row["banned_at"] if "banned_at" in keys else None,
+        calendar_token=str(row["calendar_token"] or "") if "calendar_token" in keys else "",
+        external_ics_url=str(row["external_ics_url"] or "") if "external_ics_url" in keys else "",
+        external_ics_synced_at=row["external_ics_synced_at"] if "external_ics_synced_at" in keys else None,
+        external_ics_error=str(row["external_ics_error"] or "") if "external_ics_error" in keys else "",
+        acquisition_source=str(row["acquisition_source"] or "") if "acquisition_source" in keys else "",
     )
 
 
@@ -224,6 +230,7 @@ class CRMRepository:
         bio: str = "",
         timezone_name: str = "Europe/Moscow",
         add_starter_services: bool = True,
+        acquisition_source: str = "",
     ) -> Master:
         """Create a new master (or reactivate an archived one) with default schedule and starter services."""
         existing = await self.get_master_by_tg_id(tg_user_id, include_archived=True)
@@ -252,6 +259,8 @@ class CRMRepository:
 
         slug = await self._generate_unique_slug(display_name or resolved_title)
         now_iso = format_utc(utc_now())
+        cal_token = secrets.token_urlsafe(24)
+        clean_src = re.sub(r"[^a-z0-9_-]+", "", (acquisition_source or "").strip().lower())[:32]
 
         cur = await self.conn.execute(
             """
@@ -259,10 +268,22 @@ class CRMRepository:
                 tg_user_id, slug, display_name, business_title, niche, bio,
                 timezone, slot_step_min, buffer_min, auto_confirm, cancel_limit_hours,
                 plan, pro_until, trial_used, morning_digest_hour, last_digest_date,
-                is_accepting_bookings, is_archived, archived_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 30, 15, 1, 3, 'free', NULL, 0, 8, NULL, 1, 0, NULL, ?)
+                is_accepting_bookings, is_archived, archived_at,
+                calendar_token, acquisition_source, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 30, 15, 1, 3, 'free', NULL, 0, 8, NULL, 1, 0, NULL, ?, ?, ?)
             """,
-            (tg_user_id, slug, display_name.strip(), resolved_title, niche, resolved_bio, timezone_name, now_iso),
+            (
+                tg_user_id,
+                slug,
+                display_name.strip(),
+                resolved_title,
+                niche,
+                resolved_bio,
+                timezone_name,
+                cal_token,
+                clean_src,
+                now_iso,
+            ),
         )
         master_id = cur.lastrowid
 
@@ -314,6 +335,141 @@ class CRMRepository:
         cur = await self.conn.execute("SELECT * FROM masters WHERE slug = ?", (slug,))
         row = await cur.fetchone()
         return _row_to_master(row) if row else None
+
+    async def get_master_by_calendar_token(self, token: str) -> Master | None:
+        cleaned = (token or "").strip()
+        if not cleaned or len(cleaned) < 12:
+            return None
+        cur = await self.conn.execute(
+            "SELECT * FROM masters WHERE calendar_token = ? AND is_archived = 0 AND is_banned = 0",
+            (cleaned,),
+        )
+        row = await cur.fetchone()
+        return _row_to_master(row) if row else None
+
+    async def rotate_master_calendar_token(self, master_id: int) -> Master | None:
+        new_token = secrets.token_urlsafe(24)
+        await self.conn.execute(
+            "UPDATE masters SET calendar_token = ? WHERE id = ?",
+            (new_token, master_id),
+        )
+        await self.conn.commit()
+        return await self.get_master_by_id(master_id)
+
+    async def update_master_external_ics(
+        self,
+        master_id: int,
+        *,
+        url: str | None = None,
+        synced_at: str | None = None,
+        error: str | None = None,
+        clear_synced: bool = False,
+    ) -> Master | None:
+        updates: list[str] = []
+        params: list[object] = []
+        if url is not None:
+            updates.append("external_ics_url = ?")
+            params.append(url)
+        if clear_synced:
+            updates.append("external_ics_synced_at = NULL")
+        elif synced_at is not None:
+            updates.append("external_ics_synced_at = ?")
+            params.append(synced_at)
+        if error is not None:
+            updates.append("external_ics_error = ?")
+            params.append(error[:300])
+        if not updates:
+            return await self.get_master_by_id(master_id)
+        params.append(master_id)
+        await self.conn.execute(f"UPDATE masters SET {', '.join(updates)} WHERE id = ?", params)
+        await self.conn.commit()
+        return await self.get_master_by_id(master_id)
+
+    async def replace_external_calendar_events(
+        self,
+        master_id: int,
+        events: list[tuple[str, str, str, str, bool]],
+        *,
+        synced_at_iso: str,
+    ) -> int:
+        await self.conn.execute("DELETE FROM external_calendar_events WHERE master_id = ?", (master_id,))
+        if events:
+            await self.conn.executemany(
+                """
+                INSERT INTO external_calendar_events (master_id, uid, summary, start_utc, end_utc, is_all_day)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (master_id, uid[:180], summary[:180], start_utc, end_utc, 1 if is_all_day else 0)
+                    for uid, summary, start_utc, end_utc, is_all_day in events
+                ],
+            )
+        await self.conn.execute(
+            "UPDATE masters SET external_ics_synced_at = ?, external_ics_error = '' WHERE id = ?",
+            (synced_at_iso, master_id),
+        )
+        await self.conn.commit()
+        return len(events)
+
+    async def clear_external_calendar_events(self, master_id: int) -> None:
+        await self.conn.execute("DELETE FROM external_calendar_events WHERE master_id = ?", (master_id,))
+        await self.conn.commit()
+
+    async def list_external_calendar_events(
+        self,
+        master_id: int,
+        *,
+        start_from_utc: datetime | None = None,
+        start_to_utc: datetime | None = None,
+    ) -> list[ExternalCalendarEvent]:
+        clauses = ["master_id = ?"]
+        params: list[object] = [master_id]
+        if start_from_utc is not None:
+            clauses.append("end_utc > ?")
+            params.append(format_utc(start_from_utc))
+        if start_to_utc is not None:
+            clauses.append("start_utc < ?")
+            params.append(format_utc(start_to_utc))
+        cur = await self.conn.execute(
+            f"""
+            SELECT * FROM external_calendar_events
+            WHERE {' AND '.join(clauses)}
+            ORDER BY start_utc ASC
+            """,
+            params,
+        )
+        rows = await cur.fetchall()
+        return [
+            ExternalCalendarEvent(
+                id=int(r["id"]),
+                master_id=int(r["master_id"]),
+                uid=str(r["uid"] or ""),
+                summary=str(r["summary"] or ""),
+                start_utc=str(r["start_utc"]),
+                end_utc=str(r["end_utc"]),
+                is_all_day=bool(r["is_all_day"]),
+            )
+            for r in rows
+        ]
+
+    async def count_external_calendar_events(self, master_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM external_calendar_events WHERE master_id = ?",
+            (master_id,),
+        )
+        row = await cur.fetchone()
+        return int(row["cnt"] or 0) if row else 0
+
+    async def list_masters_with_external_ics(self) -> list[Master]:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM masters
+            WHERE external_ics_url != '' AND is_archived = 0 AND is_banned = 0
+            ORDER BY id ASC
+            """
+        )
+        rows = await cur.fetchall()
+        return [_row_to_master(r) for r in rows]
 
     async def update_master_profile(
         self,
@@ -2124,6 +2280,19 @@ class CRMRepository:
         mod_cnt_row = await mod_cnt_cur.fetchone()
         blocked_events_period = int(mod_cnt_row["cnt"] or 0) if mod_cnt_row else 0
 
+        src_cur = await self.conn.execute(
+            """
+            SELECT COALESCE(NULLIF(acquisition_source, ''), 'organic') AS src, COUNT(*) AS cnt
+            FROM masters
+            GROUP BY src
+            ORDER BY cnt DESC
+            """
+        )
+        acquisition_sources = [
+            {"source": str(r["src"]), "count": int(r["cnt"] or 0)}
+            for r in await src_cur.fetchall()
+        ]
+
         return {
             "generated_at": now_iso,
             "days": days,
@@ -2164,6 +2333,7 @@ class CRMRepository:
             },
             "daily_series": list(daily_map.values()),
             "niche_breakdown": niche_breakdown,
+            "acquisition_sources": acquisition_sources,
             "funnel": funnel,
             "masters": master_rows,
             "recent_payments": recent_payments,

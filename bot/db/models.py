@@ -33,6 +33,24 @@ class Master:
     is_banned: bool = False
     ban_reason: str = ""
     banned_at: str | None = None
+    calendar_token: str = ""
+    external_ics_url: str = ""
+    external_ics_synced_at: str | None = None
+    external_ics_error: str = ""
+    acquisition_source: str = ""
+
+
+@dataclass(slots=True)
+class ExternalCalendarEvent:
+    """Cached busy event imported from a master's external Apple/Google .ics calendar."""
+
+    id: int
+    master_id: int
+    uid: str
+    summary: str
+    start_utc: str
+    end_utc: str
+    is_all_day: bool = False
 
 
 @dataclass(slots=True)

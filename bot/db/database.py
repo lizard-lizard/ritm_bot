@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import secrets
 import aiosqlite
 
 
@@ -34,6 +35,11 @@ CREATE TABLE IF NOT EXISTS masters (
     is_banned INTEGER NOT NULL DEFAULT 0,
     ban_reason TEXT NOT NULL DEFAULT '',
     banned_at TEXT NULL,
+    calendar_token TEXT NOT NULL DEFAULT '',
+    external_ics_url TEXT NOT NULL DEFAULT '',
+    external_ics_synced_at TEXT NULL,
+    external_ics_error TEXT NOT NULL DEFAULT '',
+    acquisition_source TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -170,6 +176,18 @@ CREATE TABLE IF NOT EXISTS reports (
 
 CREATE INDEX IF NOT EXISTS idx_mod_events_created ON moderation_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at);
+
+CREATE TABLE IF NOT EXISTS external_calendar_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    master_id INTEGER NOT NULL REFERENCES masters(id) ON DELETE CASCADE,
+    uid TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    start_utc TEXT NOT NULL,
+    end_utc TEXT NOT NULL,
+    is_all_day INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ext_cal_master_time ON external_calendar_events(master_id, start_utc, end_utc);
 """
 
 
@@ -208,10 +226,30 @@ class Database:
             ("is_banned", "INTEGER NOT NULL DEFAULT 0"),
             ("ban_reason", "TEXT NOT NULL DEFAULT ''"),
             ("banned_at", "TEXT NULL"),
+            ("calendar_token", "TEXT NOT NULL DEFAULT ''"),
+            ("external_ics_url", "TEXT NOT NULL DEFAULT ''"),
+            ("external_ics_synced_at", "TEXT NULL"),
+            ("external_ics_error", "TEXT NOT NULL DEFAULT ''"),
+            ("acquisition_source", "TEXT NOT NULL DEFAULT ''"),
         )
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
                 await self._conn.execute(f"ALTER TABLE masters ADD COLUMN {col_name} {col_def}")
+
+        # Backfill secret calendar subscription tokens for existing masters
+        cur_tok = await self._conn.execute(
+            "SELECT id FROM masters WHERE calendar_token IS NULL OR calendar_token = ''"
+        )
+        rows = await cur_tok.fetchall()
+        for row in rows:
+            await self._conn.execute(
+                "UPDATE masters SET calendar_token = ? WHERE id = ?",
+                (secrets.token_urlsafe(24), int(row["id"])),
+            )
+        await self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_masters_calendar_token "
+            "ON masters(calendar_token) WHERE calendar_token != ''"
+        )
 
     async def close(self) -> None:
         """Close the SQLite connection if open."""

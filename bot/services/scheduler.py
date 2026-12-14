@@ -8,7 +8,8 @@ from datetime import datetime, timedelta
 import logging
 from aiogram import Bot
 
-from bot.db.repository import CRMRepository, utc_now
+from bot.db.repository import CRMRepository, parse_utc, utc_now
+from bot.services.calendar_sync import sync_master_external_calendar
 from bot.services.freemium import PlanGuard
 from bot.services.notifications import esc, format_local_dt, safe_send_message
 from bot.services.slots import day_bounds_utc, get_zone, utc_to_local
@@ -23,6 +24,7 @@ class SchedulerStats:
     sent_24h: int = 0
     sent_2h: int = 0
     sent_digests: int = 0
+    synced_calendars: int = 0
 
 
 class ReminderScheduler:
@@ -126,6 +128,25 @@ class ReminderScheduler:
             await safe_send_message(self.bot, master.tg_user_id, text)
             await self.repo.mark_digest_sent(master.id, local_today_str)
             stats.sent_digests += 1
+
+        # 4. Periodic external Apple/Google .ics busy-slot sync (every 15 min)
+        ics_masters = await self.repo.list_masters_with_external_ics()
+        for master in ics_masters:
+            due = True
+            if master.external_ics_synced_at:
+                try:
+                    last_dt = parse_utc(master.external_ics_synced_at)
+                    due = (now_dt - last_dt) >= timedelta(minutes=15)
+                except Exception:
+                    due = True
+            if not due:
+                continue
+            try:
+                ok, _, _ = await sync_master_external_calendar(self.repo, master, now_utc=now_dt)
+                if ok:
+                    stats.synced_calendars += 1
+            except Exception:
+                logger.exception("Failed external ICS sync for master_id=%s", master.id)
 
         return stats
 

@@ -19,6 +19,10 @@ from bot.keyboards.client_kb import (
     client_my_bookings_kb,
     client_slots_kb,
 )
+from bot.services.calendar_sync import (
+    build_google_calendar_event_url,
+    sign_event_ics_token,
+)
 from bot.services.freemium import PlanGuard
 from bot.services.moderation import check_text, sanitize_text
 from bot.services.notifications import (
@@ -95,6 +99,11 @@ async def _show_client_dates(
             statuses=("pending", "confirmed"),
         )
     ]
+    ext_events = await repo.list_external_calendar_events(
+        master.id,
+        start_from_utc=now_dt - timedelta(days=1),
+        start_to_utc=now_dt + timedelta(days=16),
+    )
     dates = get_available_dates(
         master=master,
         working_hours=wh,
@@ -103,6 +112,7 @@ async def _show_client_dates(
         duration_min=svc.duration_min,
         days_ahead=14,
         now_utc=now_dt,
+        external_events=ext_events,
     )
     if not dates:
         kb = InlineKeyboardMarkup(
@@ -165,6 +175,11 @@ async def cb_client_pick_date(
             statuses=("pending", "confirmed"),
         )
     ]
+    ext_events = await repo.list_external_calendar_events(
+        master.id,
+        start_from_utc=s_utc - timedelta(hours=12),
+        start_to_utc=e_utc + timedelta(hours=12),
+    )
     slots = get_available_slots(
         master=master,
         working_hours=wh,
@@ -172,6 +187,7 @@ async def cb_client_pick_date(
         appointments=appts,
         target_date=target_date,
         duration_min=svc.duration_min,
+        external_events=ext_events,
     )
     if not slots:
         await callback.answer("Свободные окна на этот день уже разобрали", show_alert=True)
@@ -315,6 +331,14 @@ async def msg_client_phone_comment(
     )
 
 
+def _client_apple_ics_url(appt_id: int, settings: Settings) -> str:
+    if not settings.webapp_url:
+        return ""
+    secret = settings.bot_token or "ritm-demo-secret"
+    sig = sign_event_ics_token(appt_id, secret)
+    return f"{settings.webapp_url.rstrip('/')}/cal/event/{appt_id}.ics?sig={sig}"
+
+
 @router.callback_query(ClientFlowCB.filter(F.action == "go"))
 async def cb_client_confirm_booking(
     callback: CallbackQuery,
@@ -322,6 +346,7 @@ async def cb_client_confirm_booking(
     state: FSMContext,
     repo: CRMRepository,
     plan_guard: PlanGuard,
+    settings: Settings,
 ) -> None:
     assert callback.from_user is not None
     assert callback.message is not None
@@ -391,6 +416,16 @@ async def cb_client_confirm_booking(
     end_utc = start_utc + timedelta(minutes=svc.duration_min)
     status = "confirmed" if master.auto_confirm else "pending"
 
+    ext_conflicts = await repo.list_external_calendar_events(
+        master.id,
+        start_from_utc=start_utc,
+        start_to_utc=end_utc,
+    )
+    if ext_conflicts:
+        await callback.answer("Ой! Это время уже занято в календаре мастера. Выберите другое окно.", show_alert=True)
+        await _show_client_dates(callback, master_id=master.id, service_id=svc.id, repo=repo)
+        return
+
     try:
         appt = await repo.create_appointment(
             master_id=master.id,
@@ -448,12 +483,18 @@ async def cb_client_confirm_booking(
         if status == "confirmed"
         else "⏳ <b>Заявка отправлена мастеру!</b> Мы сообщим, как только он подтвердит время."
     )
+    gcal_url = build_google_calendar_event_url(detail)
+    apple_url = _client_apple_ics_url(appt.id, settings)
+    confirm_rows: list[list[InlineKeyboardButton]] = []
+    cal_row = [InlineKeyboardButton(text="📅 Google Календарь", url=gcal_url)]
+    if apple_url:
+        cal_row.append(InlineKeyboardButton(text="🍏 Apple Календарь", url=apple_url))
+    confirm_rows.append(cal_row)
+    confirm_rows.append([InlineKeyboardButton(text="📅 Мои записи", callback_data="cf:my:0:0:")])
     await safe_edit_text(
         callback.message,
         client_status_txt + "\n\n" + format_appointment_card_for_client(detail),
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="📅 Мои записи", callback_data="cf:my:0:0:")]]
-        ),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=confirm_rows),
     )
     await callback.answer("Запись оформлена!")
 
@@ -501,7 +542,12 @@ async def cb_client_my_bookings(
 
 
 @router.callback_query(ClientFlowCB.filter(F.action == "view"))
-async def cb_client_view_booking(callback: CallbackQuery, callback_data: ClientFlowCB, repo: CRMRepository) -> None:
+async def cb_client_view_booking(
+    callback: CallbackQuery,
+    callback_data: ClientFlowCB,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
     assert callback.from_user is not None
     assert callback.message is not None
     appt_id = int(callback_data.arg)
@@ -515,16 +561,28 @@ async def cb_client_view_booking(callback: CallbackQuery, callback_data: ClientF
     text = format_appointment_card_for_client(detail)
     if not can_cancel and detail.appointment.status in ("pending", "confirmed"):
         text += f"\n\nℹ️ <i>Отмена/перенос онлайн закрыты менее чем за {limit_hours} ч до визита — напишите мастеру лично.</i>"
+    gcal_url = build_google_calendar_event_url(detail) if detail.appointment.status in ("pending", "confirmed") else ""
+    apple_url = _client_apple_ics_url(appt_id, settings) if detail.appointment.status in ("pending", "confirmed") else ""
     await safe_edit_text(
         callback.message,
         text,
-        reply_markup=client_booking_detail_kb(detail, can_cancel=can_cancel),
+        reply_markup=client_booking_detail_kb(
+            detail,
+            can_cancel=can_cancel,
+            google_cal_url=gcal_url,
+            apple_cal_url=apple_url,
+        ),
     )
     await callback.answer()
 
 
 @router.callback_query(ClientFlowCB.filter(F.action == "can"))
-async def cb_client_cancel_booking(callback: CallbackQuery, callback_data: ClientFlowCB, repo: CRMRepository) -> None:
+async def cb_client_cancel_booking(
+    callback: CallbackQuery,
+    callback_data: ClientFlowCB,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
     assert callback.from_user is not None
     appt_id = int(callback_data.arg)
     detail = await repo.get_appointment_detail(appt_id)
@@ -547,7 +605,7 @@ async def cb_client_cancel_booking(callback: CallbackQuery, callback_data: Clien
         f"💼 {esc(updated.appointment.service_name)} · {dt_str}",
     )
     await callback.answer("Запись отменена")
-    await cb_client_view_booking(callback, callback_data, repo)
+    await cb_client_view_booking(callback, callback_data, repo, settings)
 
 
 @router.callback_query(ClientFlowCB.filter(F.action == "resch"))

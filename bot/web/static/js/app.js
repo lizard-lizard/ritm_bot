@@ -242,6 +242,7 @@ function renderOnboarding(main) {
           niche: chosenNiche,
           display_name: main.querySelector("#ob-name").value,
           business_title: main.querySelector("#ob-title").value,
+          acquisition_source: state.bootstrap?.acquisition_source || "",
         },
       });
       toast("Кабинет создан");

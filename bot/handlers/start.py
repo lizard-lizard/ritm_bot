@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -36,6 +38,11 @@ async def cmd_start(
     assert message.from_user is not None
     tg_id = message.from_user.id
     args = (command.args or "").strip()
+
+    if args.startswith("src_"):
+        src_tag = re.sub(r"[^a-z0-9_-]+", "", args[4:].strip().lower())[:32]
+        if src_tag:
+            await state.update_data(acquisition_source=src_tag)
 
     if args.startswith("m_"):
         slug, service_id = parse_booking_start_param(args)
@@ -258,6 +265,7 @@ async def msg_onboard_title(
         business_title=title,
         niche=niche,
         add_starter_services=True,
+        acquisition_source=str(data.get("acquisition_source") or ""),
     )
     await state.clear()
     await send_master_link_with_qr(

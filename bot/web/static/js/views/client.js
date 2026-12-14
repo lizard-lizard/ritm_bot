@@ -1,4 +1,4 @@
-import { apiFetch, getThemePreference, haptic, setThemePreference, state } from "../api.js";
+import { apiFetch, getThemePreference, haptic, openExternalUrl, setThemePreference, state } from "../api.js";
 import {
   STATUS_META,
   WEEKDAYS_SHORT,
@@ -29,7 +29,7 @@ export async function renderClientTab(
     return renderSearchSpecialists(container, { onSelectMaster });
   }
   if (tab === "book") {
-    return renderBookingFlow(container, { targetSlug, targetServiceId, onConsumeServiceId, onSwitchTab, onBooked });
+    return renderBookingFlow(container, { targetSlug, targetServiceId, onConsumeServiceId, onSwitchTab, onBooked, onStartOnboarding });
   }
   if (tab === "profile") {
     return renderClientProfile(container, { onOpenMaster, onMasterRestored, onStartOnboarding });
@@ -303,7 +303,7 @@ async function openReviewsSheet(slug, masterName) {
   });
 }
 
-async function renderBookingFlow(container, { targetSlug, targetServiceId, onConsumeServiceId, onSwitchTab, onBooked }) {
+async function renderBookingFlow(container, { targetSlug, targetServiceId, onConsumeServiceId, onSwitchTab, onBooked, onStartOnboarding }) {
   let slug = targetSlug;
   if (!slug) {
     const my = await apiFetch("/api/client/bookings");
@@ -524,7 +524,13 @@ async function renderBookingFlow(container, { targetSlug, targetServiceId, onCon
 
       ${
         m.show_branding
-          ? `<div class="muted" style="text-align:center; font-size:12px; margin-top:24px;">Онлайн-запись работает на Ритм</div>`
+          ? !state.bootstrap?.master
+            ? `<div style="text-align:center; margin-top:22px;">
+                 <button id="cl-viral-cta" type="button" class="viral-footer-btn">
+                   Онлайн-запись на Ритм · Сделать себе бесплатно →
+                 </button>
+               </div>`
+            : `<div class="muted" style="text-align:center; font-size:12px; margin-top:24px;">Онлайн-запись работает на Ритм</div>`
           : ""
       }
       <div style="display:flex; justify-content:center; margin-top:12px;">
@@ -535,6 +541,10 @@ async function renderBookingFlow(container, { targetSlug, targetServiceId, onCon
     `;
 
     container.querySelector("#cl-back-search")?.addEventListener("click", () => onSwitchTab("search"));
+    container.querySelector("#cl-viral-cta")?.addEventListener("click", () => {
+      haptic();
+      onStartOnboarding?.();
+    });
     container.querySelector("#cl-open-reviews")?.addEventListener("click", () => openReviewsSheet(m.slug, m.display_name));
     container.querySelector("#cl-report-master")?.addEventListener("click", () => {
       openReportSheet({
@@ -699,7 +709,7 @@ function openConfirmBookingSheet(master, svc, dateStr, timeStr, onSuccess) {
       }
     }
     try {
-      await apiFetch(`/api/public/master/${encodeURIComponent(master.slug)}/book`, {
+      const res = await apiFetch(`/api/public/master/${encodeURIComponent(master.slug)}/book`, {
         method: "POST",
         body: {
           service_id: svc.id,
@@ -711,8 +721,44 @@ function openConfirmBookingSheet(master, svc, dateStr, timeStr, onSuccess) {
       });
       haptic("medium");
       toast("Вы успешно записаны");
-      closeSheet();
-      onSuccess();
+      const bookedAppt = res?.appointment || {};
+      const gcalUrl = bookedAppt.calendar_google_url || "";
+      const icsUrl = bookedAppt.calendar_ics_url || "";
+      if (gcalUrl || icsUrl) {
+        const doneBody = openSheet(`
+          <div style="text-align:center;">
+            <div style="width:44px; height:44px; border-radius:50%; background:var(--green-soft); color:var(--green); display:inline-grid; place-items:center; margin-bottom:10px;">
+              ${icon("check", 22)}
+            </div>
+            <h3 style="margin:0 0 4px; font-size:19px; font-weight:700;">Вы записаны!</h3>
+            <div class="muted" style="font-size:13.5px; margin-bottom:14px;">
+              ${esc(master.display_name)} · ${esc(svc.name)}<br/>
+              <span class="tnum">${esc(prettyDate)} в ${esc(timeStr)}</span>
+            </div>
+            <div class="group-label" style="text-align:left; margin-top:0;">Добавить визит в календарь</div>
+            <div class="btn-row" style="margin-bottom:10px;">
+              ${gcalUrl ? `<button id="cb-add-google" type="button" class="btn btn-secondary btn-sm">${icon("calendar", 14)}<span>Google Календарь</span></button>` : ""}
+              ${icsUrl ? `<button id="cb-add-apple" type="button" class="btn btn-secondary btn-sm">${icon("calendar", 14)}<span>Apple Календарь</span></button>` : ""}
+            </div>
+            <button id="cb-go-my" type="button" class="btn btn-primary btn-full">К моим записям</button>
+          </div>
+        `);
+        doneBody.querySelector("#cb-add-google")?.addEventListener("click", () => {
+          haptic();
+          openExternalUrl(gcalUrl);
+        });
+        doneBody.querySelector("#cb-add-apple")?.addEventListener("click", () => {
+          haptic();
+          openExternalUrl(icsUrl);
+        });
+        doneBody.querySelector("#cb-go-my")?.addEventListener("click", () => {
+          closeSheet();
+          onSuccess();
+        });
+      } else {
+        closeSheet();
+        onSuccess();
+      }
     } catch (err) {
       toast(err.message, true);
     }
@@ -835,6 +881,18 @@ function openClientApptSheet(item, onChanged) {
     </div>
 
     ${
+      (item.status === "pending" || item.status === "confirmed") && (item.calendar_google_url || item.calendar_ics_url)
+        ? `
+      <div class="group-label" style="margin-top:0;">Добавить в календарь</div>
+      <div class="btn-row" style="margin-bottom:12px;">
+        ${item.calendar_google_url ? `<button id="cl-cal-google" type="button" class="btn btn-secondary btn-sm">${icon("calendar", 14)}<span>Google Календарь</span></button>` : ""}
+        ${item.calendar_ics_url ? `<button id="cl-cal-apple" type="button" class="btn btn-secondary btn-sm">${icon("calendar", 14)}<span>Apple Календарь</span></button>` : ""}
+      </div>
+    `
+        : ""
+    }
+
+    ${
       item.can_cancel
         ? `
       <div class="btn-row" style="margin-bottom:10px;">
@@ -883,6 +941,14 @@ function openClientApptSheet(item, onChanged) {
   `);
 
   let chosenReschTime = "";
+  body.querySelector("#cl-cal-google")?.addEventListener("click", () => {
+    haptic();
+    openExternalUrl(item.calendar_google_url);
+  });
+  body.querySelector("#cl-cal-apple")?.addEventListener("click", () => {
+    haptic();
+    openExternalUrl(item.calendar_ics_url);
+  });
   async function loadClientRescheduleSlots() {
     const dt = body.querySelector("#cl-resch-date")?.value;
     const slotsBox = body.querySelector("#cl-resch-slots");

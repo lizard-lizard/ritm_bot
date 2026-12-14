@@ -1,4 +1,4 @@
-import { apiFetch, copyText, getThemePreference, haptic, openTelegramInvoice, setThemePreference, state } from "../api.js";
+import { apiFetch, copyText, getThemePreference, haptic, openExternalUrl, openTelegramInvoice, setThemePreference, state } from "../api.js";
 import {
   buildShareTemplatesClient,
   downloadBlob,
@@ -1243,7 +1243,24 @@ async function renderCatalogTab(container, { onOpenQrStudio } = {}) {
               </div>`
             : `<div class="empty-state">Заблокированных дат нет</div>`
         }
+
+        <div class="group-label">Внешние календари</div>
+        <div class="list-group">
+          <button id="sch-open-calsync" type="button" class="list-row">
+            <span class="muted" style="display:inline-flex;">${icon("calendar", 17)}</span>
+            <div class="row-main">
+              <div class="row-title">Apple и Google Календарь</div>
+              <div class="row-sub">Подписка и защита от накладок с личными делами</div>
+            </div>
+            <span class="chevron">${icon("chevron", 15)}</span>
+          </button>
+        </div>
       `;
+
+      slot.querySelector("#sch-open-calsync")?.addEventListener("click", () => {
+        haptic();
+        openCalendarSyncSheet();
+      });
 
       slot.querySelectorAll("[data-wd]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1992,6 +2009,13 @@ async function renderProfileTab(
               <span class="chevron">${icon("chevron", 15)}</span>
             </div>
           </button>
+          <button id="pr-calsync" type="button" class="list-row">
+            <div class="row-main">
+              <div class="row-title">Apple и Google Календарь</div>
+              <div class="row-sub">Подписка webcal:// и импорт занятых окон</div>
+            </div>
+            <span class="chevron">${icon("chevron", 15)}</span>
+          </button>
         </div>
 
         <div class="group-label">${m.is_pro ? `Тариф Pro (до ${esc(m.pro_until_label)})` : "Тариф Free и лимиты"}</div>
@@ -2444,6 +2468,11 @@ async function renderProfileTab(
         openBroadcastSheet();
       });
 
+      container.querySelector("#pr-calsync")?.addEventListener("click", () => {
+        haptic();
+        openCalendarSyncSheet();
+      });
+
       withSubmitLock(container.querySelector("#pf-save-settings"), async () => {
         try {
           await apiFetch("/api/master/profile", {
@@ -2567,6 +2596,153 @@ export function openFullscreenQrSheet({
     }
   });
   body.querySelector("#qr-fs-done")?.addEventListener("click", closeSheet);
+}
+
+export async function openCalendarSyncSheet() {
+  const body = openSheet(`
+    <h3 style="margin:0 0 4px; font-size:18px; font-weight:700;">Apple и Google Календарь</h3>
+    <div class="muted" style="font-size:13px; margin-bottom:14px;">Двусторонний обмен расписанием через .ics / webcal://</div>
+    <div id="cs-body" class="loading-state" style="padding:20px 0;"><div class="spinner"></div></div>
+  `);
+
+  let syncData = null;
+  try {
+    syncData = await apiFetch("/api/master/calendar/sync", { fresh: true });
+  } catch (err) {
+    body.querySelector("#cs-body").innerHTML = `<div class="notice-box-danger">${esc(err.message)}</div>`;
+    return;
+  }
+
+  function formatSyncMeta(ext) {
+    if (!ext?.url) return `<span class="status-pill">Не подключён</span>`;
+    if (ext.error) return `<span class="status-pill paused">Ошибка синхронизации</span>`;
+    const dt = ext.synced_at ? new Date(ext.synced_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+    return `<span class="status-pill ok">Синхронизирован${dt ? ` · ${dt}` : ""} · ${ext.events_count || 0} событ.</span>`;
+  }
+
+  function render() {
+    const exp = syncData.export || {};
+    const ext = syncData.external || {};
+    const csBody = body.querySelector("#cs-body");
+    csBody.className = "";
+    csBody.innerHTML = `
+      <div class="cal-sync-box">
+        <div class="cal-sync-head">
+          <div style="font-size:14px; font-weight:700;">1. Записи Ритм → ваш календарь</div>
+        </div>
+        <p class="muted" style="font-size:12.5px; margin:4px 0 10px; line-height:1.4;">
+          Подписка обновляется автоматически в Apple Календаре (iPhone/Mac). В Google Календаре внешние ленты обновляются с задержкой в несколько часов.
+        </p>
+        <div class="cal-sync-actions">
+          <button id="cs-apple" type="button" class="btn btn-primary btn-sm">${icon("calendar", 14)}<span>Apple Календарь</span></button>
+          <button id="cs-google" type="button" class="btn btn-secondary btn-sm">${icon("calendar", 14)}<span>Google Календарь</span></button>
+          <button id="cs-copy-ics" type="button" class="btn btn-secondary btn-sm">${icon("copy", 14)}<span>Копировать .ics</span></button>
+          <button id="cs-rotate" type="button" class="btn btn-secondary btn-sm">${icon("refresh", 14)}<span>Сбросить ссылку</span></button>
+        </div>
+      </div>
+
+      <div class="cal-sync-box" style="margin-top:12px;">
+        <div class="cal-sync-head" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div style="font-size:14px; font-weight:700;">2. Личные дела → закрыть окна</div>
+          ${formatSyncMeta(ext)}
+        </div>
+        <p class="muted" style="font-size:12.5px; margin:6px 0 8px; line-height:1.4;">
+          Вставьте секретную ссылку <code>.ics</code> из Google («Настройки → Секретный адрес в формате iCal») или <code>webcal://</code> из iCloud (общий доступ «Только для чтения»).
+        </p>
+        ${ext.error ? `<div class="notice-box" style="margin-bottom:8px;">${esc(ext.error)}</div>` : ""}
+        <div class="field" style="margin-bottom:10px;">
+          <input
+            id="cs-ext-url"
+            class="input tnum"
+            type="url"
+            placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+            value="${esc(ext.url || "")}"
+          />
+        </div>
+        <button id="cs-save-ext" type="button" class="btn btn-primary btn-full btn-sm">Сохранить и синхронизировать</button>
+        ${
+          ext.url
+            ? `<div class="btn-row" style="margin-top:8px;">
+                 <button id="cs-sync-now" type="button" class="btn btn-secondary btn-sm">${icon("refresh", 13)}<span>Обновить сейчас</span></button>
+                 <button id="cs-disable-ext" type="button" class="btn btn-danger btn-sm">Отключить</button>
+               </div>`
+            : ""
+        }
+      </div>
+    `;
+
+    csBody.querySelector("#cs-apple")?.addEventListener("click", () => {
+      haptic();
+      openExternalUrl(exp.apple_subscribe_url || exp.webcal_url);
+    });
+    csBody.querySelector("#cs-google")?.addEventListener("click", () => {
+      haptic();
+      openExternalUrl(exp.google_add_url);
+    });
+    csBody.querySelector("#cs-copy-ics")?.addEventListener("click", async () => {
+      await copyText(exp.https_url || "");
+      haptic();
+      toast("Ссылка .ics скопирована");
+    });
+    withSubmitLock(csBody.querySelector("#cs-rotate"), async () => {
+      try {
+        const res = await apiFetch("/api/master/calendar/token/rotate", { method: "POST" });
+        syncData.export = res.export;
+        haptic();
+        toast("Секретная ссылка обновлена — переподключите календарь");
+        render();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    withSubmitLock(csBody.querySelector("#cs-save-ext"), async () => {
+      const val = csBody.querySelector("#cs-ext-url")?.value?.trim() || "";
+      try {
+        const res = await apiFetch("/api/master/calendar/external", {
+          method: "PUT",
+          body: { url: val },
+        });
+        syncData.external = res.external;
+        haptic();
+        if (res.ok) {
+          toast(val ? `Синхронизировано событий: ${res.external.events_count}` : "Внешний календарь отключён");
+        } else {
+          toast(res.error || "Ошибка синхронизации", true);
+        }
+        render();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    withSubmitLock(csBody.querySelector("#cs-sync-now"), async () => {
+      try {
+        const res = await apiFetch("/api/master/calendar/external/sync", { method: "POST" });
+        syncData.external = res.external;
+        haptic();
+        if (res.ok) toast(`Обновлено событий: ${res.external.events_count}`);
+        else toast(res.error || "Ошибка обновления", true);
+        render();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    withSubmitLock(csBody.querySelector("#cs-disable-ext"), async () => {
+      try {
+        const res = await apiFetch("/api/master/calendar/external", {
+          method: "PUT",
+          body: { url: "" },
+        });
+        syncData.external = res.external;
+        haptic();
+        toast("Внешний календарь отключён");
+        render();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
+
+  render();
 }
 
 function openChangeNicheSheet(master, upcomingCount, niches, onChanged) {

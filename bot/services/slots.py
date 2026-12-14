@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from bot.db.models import Appointment, BlockedSlot, Master, WorkingHours
+from bot.db.models import Appointment, BlockedSlot, ExternalCalendarEvent, Master, WorkingHours
 from bot.db.repository import parse_utc, utc_now
 
 
@@ -92,6 +92,7 @@ def get_available_slots(
     duration_min: int,
     now_utc: datetime | None = None,
     min_lead_minutes: int = 30,
+    external_events: list[ExternalCalendarEvent] | None = None,
 ) -> list[str]:
     """Return free local 'HH:MM' start times on target_date for a service of duration_min."""
     if duration_min <= 0:
@@ -151,6 +152,18 @@ def get_available_slots(
         if end_min > start_min:
             busy_intervals.append((start_min, end_min))
 
+    # External Apple/Google calendar busy events
+    if external_events:
+        for ev in external_events:
+            ev_start_local = utc_to_local(ev.start_utc, master.timezone)
+            ev_end_local = utc_to_local(ev.end_utc, master.timezone)
+            if ev_end_local <= day_start_local or ev_start_local >= day_end_local:
+                continue
+            start_min = max(0, int((ev_start_local - day_start_local).total_seconds() // 60))
+            end_min = min(24 * 60, int((ev_end_local - day_start_local).total_seconds() + 59) // 60)
+            if end_min > start_min:
+                busy_intervals.append((start_min, end_min))
+
     # Earliest allowed start today (current local time + lead buffer)
     min_start_today = -1
     if target_date == local_now.date():
@@ -183,6 +196,7 @@ def get_available_dates(
     duration_min: int,
     days_ahead: int = 14,
     now_utc: datetime | None = None,
+    external_events: list[ExternalCalendarEvent] | None = None,
 ) -> list[tuple[date, int]]:
     """Return list of (local_date, available_slot_count) for the next days_ahead days."""
     now_dt = now_utc or utc_now()
@@ -198,6 +212,7 @@ def get_available_dates(
             target_date=d,
             duration_min=duration_min,
             now_utc=now_dt,
+            external_events=external_events,
         )
         if slots:
             dates.append((d, len(slots)))

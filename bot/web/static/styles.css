@@ -1662,6 +1662,44 @@ body.theme-dark .panel .slug-input {
   margin-top: 14px;
 }
 
+.cal-sync-box {
+  background: var(--surface-muted);
+  border: 0.5px solid var(--separator);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.cal-sync-box code {
+  font-size: 11.5px;
+  background: var(--surface);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.cal-sync-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.viral-footer-btn {
+  border: 0.5px solid var(--separator);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: transform 0.12s ease, opacity 0.12s ease;
+}
+
+.viral-footer-btn:active {
+  transform: scale(0.97);
+  opacity: 0.8;
+}
+
 /* Moderation, Ban Banner & Client Reporting */
 .notice-box-danger {
   background: var(--red-soft);

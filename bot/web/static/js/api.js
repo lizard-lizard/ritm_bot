@@ -90,6 +90,19 @@ export function openTelegramInvoice(url, cb) {
   }
 }
 
+export function openExternalUrl(url) {
+  if (!url) return;
+  if (tg?.openLink) {
+    try {
+      tg.openLink(url);
+      return;
+    } catch {
+      // fallback below
+    }
+  }
+  window.open(url, "_blank", "noopener");
+}
+
 export function copyText(text) {
   if (navigator.clipboard?.writeText) {
     return navigator.clipboard.writeText(text);
