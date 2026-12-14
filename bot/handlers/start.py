@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, Message
 from bot.config import Settings
 from bot.db.models import NICHE_PRESETS
 from bot.db.repository import CRMRepository
-from bot.handlers.helpers import build_master_booking_link, render_client_master_card, render_master_dashboard
+from bot.handlers.helpers import render_client_master_card, render_master_dashboard, send_master_link_with_qr
 from bot.services.qr_service import parse_booking_start_param
 from bot.keyboards.callbacks import NavCB
 from bot.keyboards.common_kb import cancel_fsm_kb, onboarding_niche_kb, welcome_kb
@@ -260,11 +260,15 @@ async def msg_onboard_title(
         add_starter_services=True,
     )
     await state.clear()
-    link = await build_master_booking_link(message.bot, master)
-    await message.answer(
-        f"🎉 <b>CRM готова к работе!</b>\n\n"
-        f"Мы добавили стартовые услуги и стандартный график (Пн–Пт 10:00–20:00, Сб 11:00–18:00).\n"
-        f"🔗 <b>Ваша ссылка для клиентов:</b>\n<code>{link}</code>\n\n"
-        f"Отправьте её клиентам или разместите в соцсетях!"
+    await send_master_link_with_qr(
+        message,
+        master=master,
+        repo=repo,
+        settings=settings,
+        intro_html=(
+            "🎉 <b>CRM готова к работе!</b>\n"
+            "Мы добавили стартовые услуги и стандартный график (Пн–Пт 10:00–20:00, Сб 11:00–18:00)."
+        ),
+        include_back_btn=False,
     )
     await render_master_dashboard(message, master=master, repo=repo, plan_guard=plan_guard, settings=settings)

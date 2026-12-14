@@ -1605,6 +1605,63 @@ body.theme-dark .panel .slug-input {
   padding: 0 8px;
 }
 
+.qr-inline-sheet-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--surface-muted);
+  border: 0.5px solid var(--separator);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.qr-inline-sheet-card .qr-thumb-btn {
+  width: 82px;
+  height: 82px;
+  padding: 5px;
+  border-radius: 10px;
+}
+
+.qr-inline-sheet-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.qr-inline-sheet-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.qr-inline-sheet-url {
+  font-size: 11.5px;
+  color: var(--muted);
+  word-break: break-all;
+  line-height: 1.3;
+  margin-top: 2px;
+}
+
+.qr-inline-sheet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.qr-inline-sheet-actions .btn-sm {
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+.qr-fs-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 14px;
+}
+
 /* Moderation, Ban Banner & Client Reporting */
 .notice-box-danger {
   background: var(--red-soft);

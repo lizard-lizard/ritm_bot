@@ -2,23 +2,21 @@
 
 from __future__ import annotations
 
-from urllib.parse import quote
-
 from aiogram import F, Router
-from aiogram.filters import StateFilter
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import CallbackQuery, Message
 
 from bot.config import Settings
 from bot.db.repository import CRMRepository
-from bot.handlers.helpers import build_master_booking_link, render_master_dashboard
+from bot.handlers.helpers import render_master_dashboard, send_master_link_with_qr
 from bot.keyboards.callbacks import NavCB
 from bot.keyboards.common_kb import cancel_fsm_kb
 from bot.keyboards.master_kb import master_settings_kb, timezone_picker_kb
 from bot.services.freemium import PlanGuard
 from bot.services.moderation import check_text, sanitize_text
 from bot.services.notifications import esc, safe_edit_text
-from bot.services.qr_service import render_qr_png
+from bot.services.qr_service import is_link_request_text
 from bot.states.forms import ProfileEditFSM
 
 router = Router(name="master_menu")
@@ -42,46 +40,59 @@ async def cb_master_dashboard(
     await callback.answer()
 
 
-@router.callback_query(NavCB.filter(F.action == "link"))
-async def cb_booking_link(callback: CallbackQuery, repo: CRMRepository, settings: Settings) -> None:
+@router.message(Command("link", "qr"), StateFilter("*"))
+async def cmd_booking_link(
+    message: Message,
+    state: FSMContext,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
+    await state.clear()
+    assert message.from_user is not None
+    master = await repo.get_master_by_tg_id(message.from_user.id)
+    if master is None:
+        await message.answer("Сначала создайте профиль специалиста через /start, чтобы получить ссылку и QR-код.")
+        return
+    await send_master_link_with_qr(message, master=master, repo=repo, settings=settings)
+
+
+@router.message(StateFilter(None), F.text.func(is_link_request_text))
+async def msg_booking_link_request(
+    message: Message,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
+    assert message.from_user is not None
+    master = await repo.get_master_by_tg_id(message.from_user.id)
+    if master is None:
+        await message.answer("Сначала создайте профиль специалиста через /start, чтобы получить ссылку и QR-код.")
+        return
+    await send_master_link_with_qr(message, master=master, repo=repo, settings=settings)
+
+
+@router.callback_query(NavCB.filter(F.action == "link"), StateFilter("*"))
+async def cb_booking_link(
+    callback: CallbackQuery,
+    callback_data: NavCB,
+    state: FSMContext,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
+    await state.clear()
     assert callback.from_user is not None
     assert callback.message is not None
     master = await repo.get_master_by_tg_id(callback.from_user.id)
     if master is None:
-        await callback.answer()
+        await callback.answer("Сначала создайте профиль мастера", show_alert=True)
         return
-    link = await build_master_booking_link(callback.bot, master)
-    qr_bytes = render_qr_png(link, scale=12, border=4)
-    caption = (
-        f"🔗 <b>Ссылка и QR-код для онлайн-записи</b>\n\n"
-        f"<code>{link}</code>\n\n"
-        f"📋 <b>Шаблон для соцсетей:</b>\n"
-        f"<blockquote>Записаться ко мне онлайн на удобное время можно прямо в Telegram: {link}</blockquote>"
-    )
-    share_text = f"Записаться ко мне онлайн ({master.display_name}):"
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text="📤 Поделиться ссылкой",
-                url=f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}",
-            )
-        ]
-    ]
-    if settings.webapp_url:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="📱 QR-студия и ссылки по услугам",
-                    web_app=WebAppInfo(url=f"{settings.webapp_url.rstrip('/')}/?tab=links"),
-                )
-            ]
-        )
-    rows.append([InlineKeyboardButton(text="◀️ В кабинет", callback_data="nav:master:")])
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
-    await callback.message.answer_photo(
-        BufferedInputFile(qr_bytes, filename=f"ritm_qr_{master.slug}.png"),
-        caption=caption,
-        reply_markup=kb,
+    extra = (callback_data.extra or "").strip()
+    service_id = int(extra) if extra.isdigit() and int(extra) > 0 else None
+    await send_master_link_with_qr(
+        callback.message,
+        master=master,
+        repo=repo,
+        settings=settings,
+        service_id=service_id,
     )
     await callback.answer()
 

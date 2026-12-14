@@ -15,8 +15,14 @@ import pytest
 
 from bot.config import Settings
 from bot.db.repository import CRMRepository
+from bot.handlers.helpers import send_master_link_with_qr
+from bot.handlers.master_menu import cb_booking_link, cmd_booking_link, msg_booking_link_request
+from bot.handlers.master_services import cb_service_qr
+from bot.handlers.start import msg_onboard_title
+from bot.keyboards.callbacks import NavCB, ServiceCB
 from bot.services.freemium import PlanGuard
 from bot.services.qr_service import (
+    is_link_request_text,
     make_qr_matrix,
     parse_booking_start_param,
     render_qr_png,
@@ -242,5 +248,237 @@ async def test_qr_send_and_bootstrap_service_deep_link(
         boot = await r_boot.json()
         assert boot["target_slug"] == "anna_nails"
         assert boot["target_service_id"] == svc_id
+    finally:
+        await client.close()
+
+
+def test_is_link_request_text() -> None:
+    positives = [
+        "ссылка",
+        "Моя ссылка!",
+        "дай ссылку",
+        "  Скинь ссылку? ",
+        "ссылка для записи",
+        "QR",
+        "мой qr-код",
+        "кьюар код",
+        "link",
+        "my link.",
+    ]
+    for phrase in positives:
+        assert is_link_request_text(phrase), f"Expected True for {phrase!r}"
+
+    negatives = [
+        None,
+        "",
+        "привет",
+        "хочу записаться по ссылке завтра",
+        "ссылка не работает, помогите пожалуйста мне",
+        "отменить запись",
+        "цена маникюра",
+        "12345",
+    ]
+    for phrase in negatives:
+        assert not is_link_request_text(phrase), f"Expected False for {phrase!r}"
+
+
+class _FakeState:
+    def __init__(self, data: dict | None = None) -> None:
+        self._data = dict(data or {})
+        self.cleared = False
+
+    async def clear(self) -> None:
+        self.cleared = True
+        self._data.clear()
+
+    async def get_data(self) -> dict:
+        return dict(self._data)
+
+
+class _FakeBot:
+    username = "ritm_testbot"
+
+    async def get_me(self):
+        return SimpleNamespace(username=self.username)
+
+
+class _FakeMessage:
+    def __init__(self, tg_user_id: int, text: str = "", bot: _FakeBot | None = None) -> None:
+        self.from_user = SimpleNamespace(id=tg_user_id, first_name="Анна", full_name="Анна", username="anna")
+        self.text = text
+        self.bot = bot or _FakeBot()
+        self.photos: list[dict] = []
+        self.texts: list[dict] = []
+
+    async def answer_photo(self, photo, *, caption: str = "", reply_markup=None) -> None:
+        self.photos.append({"photo": photo, "caption": caption, "reply_markup": reply_markup})
+
+    async def answer(self, text: str, *, reply_markup=None) -> None:
+        self.texts.append({"text": text, "reply_markup": reply_markup})
+
+
+class _FakeCallback:
+    def __init__(self, tg_user_id: int, message: _FakeMessage) -> None:
+        self.from_user = SimpleNamespace(id=tg_user_id)
+        self.message = message
+        self.bot = message.bot
+        self.answers: list[tuple[str | None, bool]] = []
+
+    async def answer(self, text: str | None = None, show_alert: bool = False) -> None:
+        self.answers.append((text, show_alert))
+
+
+def _assert_markup_callbacks_valid(markup) -> None:
+    assert markup is not None
+    for row in markup.inline_keyboard:
+        for btn in row:
+            if btn.callback_data is not None:
+                assert 0 < len(btn.callback_data.encode("utf-8")) <= 64
+
+
+async def test_bot_auto_qr_all_entry_points(
+    repo: CRMRepository, plan_guard: PlanGuard, settings: Settings
+) -> None:
+    prod_settings = settings.model_copy(update={"webapp_url": "https://ritm.example.com"})
+    master = await repo.create_master(
+        tg_user_id=900101,
+        display_name="Анна",
+        business_title="Маникюр",
+        niche="beauty",
+        add_starter_services=True,
+    )
+    svcs = await repo.list_services(master.id, active_only=True)
+    assert len(svcs) >= 1
+    svc = svcs[0]
+
+    # 1. Direct helper: general + service-specific
+    msg = _FakeMessage(master.tg_user_id)
+    link = await send_master_link_with_qr(msg, master=master, repo=repo, settings=prod_settings)
+    assert link == f"https://t.me/ritm_testbot?start=m_{master.slug}"
+    assert len(msg.photos) == 1
+    p = msg.photos[0]
+    assert p["photo"].data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert link in p["caption"]
+    assert len(p["caption"]) <= 1024
+    _assert_markup_callbacks_valid(p["reply_markup"])
+    btn_urls = [b.web_app.url for r in p["reply_markup"].inline_keyboard for b in r if b.web_app]
+    assert any("tab=links" in u for u in btn_urls)
+
+    # 2. /link command
+    cmd_msg = _FakeMessage(master.tg_user_id, "/link")
+    cmd_state = _FakeState({"tmp": 1})
+    await cmd_booking_link(cmd_msg, cmd_state, repo, prod_settings)  # type: ignore[arg-type]
+    assert cmd_state.cleared is True
+    assert len(cmd_msg.photos) == 1
+    assert f"m_{master.slug}" in cmd_msg.photos[0]["caption"]
+
+    # 3. Free-text link request
+    txt_msg = _FakeMessage(master.tg_user_id, "дай ссылку")
+    await msg_booking_link_request(txt_msg, repo, prod_settings)  # type: ignore[arg-type]
+    assert len(txt_msg.photos) == 1
+    assert txt_msg.photos[0]["photo"].data.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 4. Non-master requesting link gets guidance instead of photo
+    guest_msg = _FakeMessage(999888, "/qr")
+    await cmd_booking_link(guest_msg, _FakeState(), repo, prod_settings)  # type: ignore[arg-type]
+    assert len(guest_msg.photos) == 0
+    assert len(guest_msg.texts) == 1
+
+    # 5. Callback nav:link (general + service-specific)
+    cb_msg = _FakeMessage(master.tg_user_id)
+    cb = _FakeCallback(master.tg_user_id, cb_msg)
+    await cb_booking_link(cb, NavCB(action="link", extra=str(svc.id)), _FakeState(), repo, prod_settings)  # type: ignore[arg-type]
+    assert len(cb_msg.photos) == 1
+    assert f"m_{master.slug}__s_{svc.id}" in cb_msg.photos[0]["caption"]
+    _assert_markup_callbacks_valid(cb_msg.photos[0]["reply_markup"])
+    cb_urls = [b.web_app.url for r in cb_msg.photos[0]["reply_markup"].inline_keyboard for b in r if b.web_app]
+    assert any(f"service_id={svc.id}" in u for u in cb_urls)
+
+    # 6. Service card QR button callback
+    svc_cb_msg = _FakeMessage(master.tg_user_id)
+    svc_cb = _FakeCallback(master.tg_user_id, svc_cb_msg)
+    await cb_service_qr(svc_cb, ServiceCB(action="qr", id=svc.id), repo, prod_settings)  # type: ignore[arg-type]
+    assert len(svc_cb_msg.photos) == 1
+    assert f"m_{master.slug}__s_{svc.id}" in svc_cb_msg.photos[0]["caption"]
+
+    # 7. Post-onboarding message sends QR photo automatically
+    onb_msg = _FakeMessage(900202, "-")
+    onb_state = _FakeState({"niche": "tutor", "display_name": "Ольга"})
+    await msg_onboard_title(onb_msg, onb_state, repo, plan_guard, prod_settings)  # type: ignore[arg-type]
+    assert onb_state.cleared is True
+    assert len(onb_msg.photos) == 1
+    assert onb_msg.photos[0]["photo"].data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert "CRM готова" in onb_msg.photos[0]["caption"]
+    assert len(onb_msg.texts) >= 1  # dashboard follows
+
+    # 8. Banned master cannot generate QR
+    await repo.set_master_ban(master.id, banned=True, reason="spam")
+    banned_master = await repo.get_master_by_id(master.id)
+    assert banned_master is not None
+    ban_msg = _FakeMessage(master.tg_user_id)
+    res_link = await send_master_link_with_qr(ban_msg, master=banned_master, repo=repo, settings=prod_settings)
+    assert res_link == ""
+    assert len(ban_msg.photos) == 0
+    assert len(ban_msg.texts) == 1
+
+
+async def test_api_onboard_slug_and_free_windows_return_auto_qr(
+    repo: CRMRepository, plan_guard: PlanGuard, settings: Settings
+) -> None:
+    prod_settings = settings.model_copy(
+        update={
+            "demo_mode": False,
+            "bot_token": "999:test-secret-token",
+            "webapp_url": "https://ritm.example.com",
+        }
+    )
+
+    class FakeBot:
+        async def get_me(self):
+            return SimpleNamespace(username="ritm_testbot")
+
+    app = create_web_app(repo=repo, settings=prod_settings, plan_guard=plan_guard, bot=FakeBot())  # type: ignore[arg-type]
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        init_new = _sign_init_data({"id": 777901, "first_name": "Мария"}, prod_settings.bot_token)
+        headers = {"X-Telegram-Init-Data": init_new}
+
+        # Onboard returns links + qr_matrix
+        r_onb = await client.post(
+            "/api/master/onboard",
+            headers=headers,
+            json={"niche": "beauty", "display_name": "Мария", "business_title": "Брови"},
+        )
+        assert r_onb.status == 201
+        onb = await r_onb.json()
+        assert onb["links"]["bot"].startswith("https://t.me/ritm_testbot?start=m_")
+        assert isinstance(onb["qr_matrix"], list) and len(onb["qr_matrix"]) >= 25
+
+        # Slug patch returns updated links + qr_matrix
+        r_slug = await client.patch("/api/master/slug", headers=headers, json={"slug": "maria_brows"})
+        assert r_slug.status == 200
+        sp = await r_slug.json()
+        assert sp["links"]["bot"] == "https://t.me/ritm_testbot?start=m_maria_brows"
+        assert isinstance(sp["qr_matrix"], list) and len(sp["qr_matrix"]) >= 25
+
+        # Free windows returns service-specific booking_link, links, service_price, qr_matrix
+        svcs = (await (await client.get("/api/master/services", headers=headers)).json())["services"]
+        assert len(svcs) >= 2
+        svc0, svc1 = svcs[0], svcs[1]
+
+        r_fw0 = await client.get(f"/api/master/free-windows?service_id={svc0['id']}&days=7", headers=headers)
+        assert r_fw0.status == 200
+        fw0 = await r_fw0.json()
+        assert fw0["service_price"] == svc0["price"]
+        assert fw0["booking_link"] == f"https://t.me/ritm_testbot?start=m_maria_brows__s_{svc0['id']}"
+        assert fw0["links"]["bot"] == fw0["booking_link"]
+        assert isinstance(fw0["qr_matrix"], list) and len(fw0["qr_matrix"]) >= 25
+
+        r_fw1 = await client.get(f"/api/master/free-windows?service_id={svc1['id']}&days=7", headers=headers)
+        assert r_fw1.status == 200
+        fw1 = await r_fw1.json()
+        assert fw1["booking_link"] == f"https://t.me/ritm_testbot?start=m_maria_brows__s_{svc1['id']}"
+        assert fw1["qr_matrix"] != fw0["qr_matrix"]
     finally:
         await client.close()

@@ -376,7 +376,20 @@ def create_web_app(
             timezone_name=tz_name,
             add_starter_services=True,
         )
-        return web.json_response({"master": _serialize_master(master)}, status=201)
+        bot_username = await _get_bot_username()
+        links = build_booking_links(
+            master.slug,
+            bot_username=bot_username,
+            webapp_url=_effective_webapp_base(request),
+        )
+        return web.json_response(
+            {
+                "master": _serialize_master(master),
+                "links": links,
+                "qr_matrix": make_qr_matrix(links["primary"]),
+            },
+            status=201,
+        )
 
     # ------------------------------------------------------------------
     # Master Dashboard & Profile
@@ -543,7 +556,13 @@ def create_web_app(
             bot_username=bot_username,
             webapp_url=_effective_webapp_base(request),
         )
-        return web.json_response({"master": _serialize_master(updated), "links": links})
+        return web.json_response(
+            {
+                "master": _serialize_master(updated),
+                "links": links,
+                "qr_matrix": make_qr_matrix(links["primary"]),
+            }
+        )
 
     async def api_master_qr_send(request: web.Request) -> web.Response:
         _, master = await _require_master(request)
@@ -1305,11 +1324,13 @@ def create_web_app(
             text_lines.append(f"• {label}: {', '.join(slots[:8])}" + ("..." if len(slots) > 8 else ""))
 
         bot_username = await _get_bot_username()
-        booking_link = (
-            f"https://t.me/{bot_username}?start=m_{master.slug}"
-            if bot_username
-            else (f"{settings.webapp_url.rstrip('/')}/?slug={master.slug}" if settings.webapp_url else f"/?slug={master.slug}")
+        links = build_booking_links(
+            master.slug,
+            bot_username=bot_username,
+            webapp_url=_effective_webapp_base(request),
+            service_id=svc.id,
         )
+        booking_link = links["primary"]
         if len(day_rows) == 0:
             text_lines = ["На ближайшие дни свободных окошек не осталось."]
         else:
@@ -1319,6 +1340,10 @@ def create_web_app(
             {
                 "service_id": svc.id,
                 "service_name": svc.name,
+                "service_price": svc.price,
+                "booking_link": booking_link,
+                "links": links,
+                "qr_matrix": make_qr_matrix(booking_link),
                 "days": day_rows,
                 "text": "\n".join(text_lines),
             }

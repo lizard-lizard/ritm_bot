@@ -1,6 +1,6 @@
 import { apiFetch, initTelegramSdk, state } from "./api.js";
 import { cleanNicheLabel, esc, formatRub, icon, ritmMark, toast } from "./ui.js";
-import { openProModal, renderMasterTab } from "./views/master.js";
+import { openFullscreenQrSheet, openProModal, renderMasterTab } from "./views/master.js";
 import { renderClientTab } from "./views/client.js";
 
 const MASTER_TABS = [
@@ -24,6 +24,7 @@ let clientTab = "search";
 let activeSlug = null;
 let activeServiceId = null;
 let initialProfileSub = null;
+let initialQrServiceId = null;
 let renderSeq = 0;
 
 async function loadBootstrap(fresh = false) {
@@ -235,7 +236,7 @@ function renderOnboarding(main) {
 
   main.querySelector("#ob-submit").addEventListener("click", async () => {
     try {
-      await apiFetch("/api/master/onboard", {
+      const created = await apiFetch("/api/master/onboard", {
         method: "POST",
         body: {
           niche: chosenNiche,
@@ -244,10 +245,23 @@ function renderOnboarding(main) {
         },
       });
       toast("Кабинет создан");
-      await loadBootstrap();
+      await loadBootstrap(true);
       role = "master";
       masterTab = "bookings";
-      renderApp();
+      await renderApp();
+      if (created?.qr_matrix && created?.links?.primary) {
+        openFullscreenQrSheet({
+          matrix: created.qr_matrix,
+          style: "rounded",
+          includeBrand: true,
+          master: created.master,
+          service: null,
+          url: created.links.primary,
+          target: created.links.bot ? "bot" : "webapp",
+          title: "Кабинет готов!",
+          subtitle: "Ваша ссылка и QR-код для клиентов уже созданы",
+        });
+      }
     } catch (err) {
       toast(err.message, true);
     }
@@ -286,12 +300,24 @@ async function renderApp() {
 
     if (role === "master") {
       const subToPass = masterTab === "profile" ? initialProfileSub : null;
+      const qrSvcToPass = masterTab === "profile" ? initialQrServiceId : null;
       await renderMasterTab(masterTab, view, {
         openProSheet,
         refreshBootstrap: () => loadBootstrap(true),
         initialProfileSub: subToPass,
         onConsumeProfileSub: () => {
           initialProfileSub = null;
+        },
+        initialQrServiceId: qrSvcToPass,
+        onConsumeQrServiceId: () => {
+          initialQrServiceId = null;
+        },
+        onOpenQrStudio: (serviceId = null) => {
+          role = "master";
+          masterTab = "profile";
+          initialProfileSub = "links";
+          initialQrServiceId = serviceId || null;
+          renderApp();
         },
         onPreviewAsClient: (slug, serviceId = null) => {
           role = "client";
@@ -375,6 +401,7 @@ async function boot() {
       role = "master";
       masterTab = "profile";
       initialProfileSub = "links";
+      initialQrServiceId = b.target_service_id || null;
     } else if (b.master) {
       role = "master";
     } else if (b.archived_master) {

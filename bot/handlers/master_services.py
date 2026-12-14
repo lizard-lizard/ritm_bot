@@ -6,8 +6,10 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from bot.config import Settings
 from bot.db.models import Master
 from bot.db.repository import CRMRepository
+from bot.handlers.helpers import send_master_link_with_qr
 from bot.keyboards.callbacks import ServiceCB
 from bot.keyboards.common_kb import cancel_fsm_kb
 from bot.keyboards.master_kb import service_detail_kb, services_list_kb
@@ -77,6 +79,33 @@ async def cb_service_view(callback: CallbackQuery, callback_data: ServiceCB, rep
         f"📍 <b>Статус:</b> {status_txt}"
     )
     await safe_edit_text(callback.message, text, reply_markup=service_detail_kb(svc))
+    await callback.answer()
+
+
+@router.callback_query(ServiceCB.filter(F.action == "qr"))
+async def cb_service_qr(
+    callback: CallbackQuery,
+    callback_data: ServiceCB,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
+    assert callback.from_user is not None
+    assert callback.message is not None
+    master = await repo.get_master_by_tg_id(callback.from_user.id)
+    if master is None:
+        await callback.answer()
+        return
+    svc = await repo.get_service(callback_data.id, master.id)
+    if svc is None:
+        await callback.answer("Услуга не найдена", show_alert=True)
+        return
+    await send_master_link_with_qr(
+        callback.message,
+        master=master,
+        repo=repo,
+        settings=settings,
+        service_id=svc.id,
+    )
     await callback.answer()
 
 

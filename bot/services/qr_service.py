@@ -4,9 +4,46 @@ from __future__ import annotations
 
 import html
 import io
+import re
 import segno
 
 from bot.db.models import Master, Service
+
+_LINK_REQUEST_PHRASES = frozenset(
+    {
+        "ссылка",
+        "моя ссылка",
+        "ссылку",
+        "дай ссылку",
+        "скинь ссылку",
+        "пришли ссылку",
+        "получить ссылку",
+        "ссылка для записи",
+        "ссылка на запись",
+        "ссылка клиентам",
+        "qr",
+        "qr код",
+        "qr-код",
+        "мой qr",
+        "мой qr код",
+        "мой qr-код",
+        "кьюар",
+        "кьюар код",
+        "кьюар-код",
+        "link",
+        "my link",
+    }
+)
+
+
+def is_link_request_text(text: str | None) -> bool:
+    """Return True only when user text is an explicit request for their booking link or QR."""
+    if not text:
+        return False
+    normalized = re.sub(r"\s+", " ", text.strip().lower()).strip('.,!?—–-:;()"«»\'')
+    if not normalized or len(normalized) > 40:
+        return False
+    return normalized in _LINK_REQUEST_PHRASES
 
 
 def parse_booking_start_param(param: str | None) -> tuple[str | None, int | None]:

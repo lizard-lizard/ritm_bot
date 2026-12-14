@@ -40,7 +40,7 @@ def master_dashboard_kb(is_pro_active: bool, webapp_url: str = "") -> InlineKeyb
     kb.button(text="🗓 График и окна", callback_data=ScheduleCB(action="menu"))
     kb.button(text="📊 Аналитика", callback_data=AnalyticsCB(action="view", days=30))
     kb.button(text="📣 Рассылка" + ("" if is_pro_active else " 🔒"), callback_data=BroadcastCB(action="menu"))
-    kb.button(text="🔗 Моя ссылка", callback_data=NavCB(action="link"))
+    kb.button(text="🔗 Моя ссылка и QR", callback_data=NavCB(action="link"))
     kb.button(text="⚙️ Настройки", callback_data=NavCB(action="settings"))
     kb.button(text="💎 Pro-тариф" if not is_pro_active else "💎 Мой Pro", callback_data=ProCB(action="menu"))
     kb.button(text="👤 Режим клиента", callback_data=ClientFlowCB(action="my"))
@@ -97,8 +97,13 @@ def service_detail_kb(service: Service) -> InlineKeyboardMarkup:
     tog_txt = "⏸ Скрыть услугу" if service.is_active else "✅ Включить услугу"
     kb.button(text=tog_txt, callback_data=ServiceCB(action="toggle", id=service.id))
     kb.button(text="🗑 Удалить", callback_data=ServiceCB(action="del", id=service.id))
-    kb.button(text="◀️ К услугам", callback_data=ServiceCB(action="list"))
-    kb.adjust(2, 1, 2, 1)
+    if service.is_active:
+        kb.button(text="🔗 Ссылка и QR услуги", callback_data=ServiceCB(action="qr", id=service.id))
+        kb.button(text="◀️ К услугам", callback_data=ServiceCB(action="list"))
+        kb.adjust(2, 1, 2, 1, 1)
+    else:
+        kb.button(text="◀️ К услугам", callback_data=ServiceCB(action="list"))
+        kb.adjust(2, 1, 2, 1)
     return kb.as_markup()
 
 

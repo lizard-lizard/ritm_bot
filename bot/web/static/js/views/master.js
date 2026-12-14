@@ -41,11 +41,21 @@ const PAYMENT_LABELS = {
 export async function renderMasterTab(
   tab,
   container,
-  { openProSheet, refreshBootstrap, onPreviewAsClient, onMasterArchived, initialProfileSub, onConsumeProfileSub }
+  {
+    openProSheet,
+    refreshBootstrap,
+    onPreviewAsClient,
+    onMasterArchived,
+    initialProfileSub,
+    onConsumeProfileSub,
+    initialQrServiceId,
+    onConsumeQrServiceId,
+    onOpenQrStudio,
+  }
 ) {
   if (tab === "bookings") return renderBookingsTab(container, { openProSheet });
   if (tab === "clients") return renderClientsTab(container, { openProSheet });
-  if (tab === "catalog") return renderCatalogTab(container);
+  if (tab === "catalog") return renderCatalogTab(container, { onOpenQrStudio });
   if (tab === "money") return renderMoneyTab(container, { openProSheet });
   if (tab === "profile") {
     return renderProfileTab(container, {
@@ -55,6 +65,8 @@ export async function renderMasterTab(
       onMasterArchived,
       initialProfileSub,
       onConsumeProfileSub,
+      initialQrServiceId,
+      onConsumeQrServiceId,
     });
   }
 }
@@ -590,19 +602,91 @@ async function openFreeWindowsSheet() {
       <label>Готовый текст для соцсетей и канала</label>
       <textarea id="fw-text" class="textarea free-win-preview">Загружаем окошки…</textarea>
     </div>
+    <div class="qr-inline-sheet-card" id="fw-qr-card">
+      <button id="fw-qr-thumb" type="button" class="qr-thumb-btn" title="Открыть QR крупно" aria-label="Открыть QR-код во весь экран">
+        <div class="spinner" style="width:20px;height:20px;"></div>
+      </button>
+      <div class="qr-inline-sheet-meta">
+        <div class="qr-inline-sheet-title">QR-код для записи</div>
+        <div id="fw-qr-url" class="qr-inline-sheet-url tnum">Формируем ссылку…</div>
+        <div class="qr-inline-sheet-actions">
+          <button id="fw-share" type="button" class="btn btn-secondary btn-sm">${icon("share", 13)}<span>Поделиться</span></button>
+          <button id="fw-send-qr" type="button" class="btn btn-secondary btn-sm">${icon("send", 13)}<span>QR в чат</span></button>
+        </div>
+      </div>
+    </div>
     <button id="fw-copy" class="btn btn-primary btn-full">${icon("copy", 14)}<span>Копировать текст</span></button>
   `);
 
+  let latestRes = null;
+  let reqSeq = 0;
+
   async function refreshText() {
+    const seq = ++reqSeq;
     const svcId = body.querySelector("#fw-svc").value;
     const days = body.querySelector("#fw-days").value;
     const res = await apiFetch(`/api/master/free-windows?service_id=${svcId}&days=${days}`);
+    if (seq !== reqSeq) return;
+    latestRes = res;
     body.querySelector("#fw-text").value = res.text;
+    const urlEl = body.querySelector("#fw-qr-url");
+    if (urlEl) urlEl.textContent = res.booking_link || "";
+    const thumbEl = body.querySelector("#fw-qr-thumb");
+    if (thumbEl && res.qr_matrix) {
+      thumbEl.innerHTML = renderQrMatrixSvg(res.qr_matrix, {
+        size: 72,
+        style: "rounded",
+        includeBrand: true,
+      });
+    }
   }
 
   body.querySelector("#fw-svc").addEventListener("change", refreshText);
   body.querySelector("#fw-days").addEventListener("change", refreshText);
   await refreshText();
+
+  body.querySelector("#fw-qr-thumb")?.addEventListener("click", () => {
+    if (!latestRes?.qr_matrix) return;
+    const master = state.bootstrap?.master || { display_name: "Специалист", business_title: "" };
+    haptic();
+    openFullscreenQrSheet({
+      matrix: latestRes.qr_matrix,
+      style: "rounded",
+      includeBrand: true,
+      master,
+      service: { name: latestRes.service_name, price: latestRes.service_price ?? 0, id: latestRes.service_id },
+      url: latestRes.booking_link,
+      target: latestRes.links?.bot ? "bot" : "webapp",
+      showBranding: !master.is_pro,
+    });
+  });
+
+  body.querySelector("#fw-share")?.addEventListener("click", async () => {
+    if (!latestRes?.booking_link) return;
+    haptic();
+    await openTelegramShare(latestRes.booking_link, latestRes.text, () => toast("Ссылка скопирована"));
+  });
+
+  withSubmitLock(body.querySelector("#fw-send-qr"), async () => {
+    if (!latestRes?.qr_matrix) return;
+    const master = state.bootstrap?.master || { display_name: "Специалист", business_title: "", is_pro: false };
+    try {
+      const res = await sendStudioQrToBot({
+        matrix: latestRes.qr_matrix,
+        style: "rounded",
+        includeBrand: true,
+        master,
+        service: { name: latestRes.service_name, price: latestRes.service_price ?? 0, id: latestRes.service_id },
+        url: latestRes.booking_link,
+        target: latestRes.links?.bot ? "bot" : "webapp",
+        showBranding: !master.is_pro,
+      });
+      haptic();
+      toast(res.message || "QR-визитка отправлена в чат бота");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
 
   body.querySelector("#fw-copy").addEventListener("click", async () => {
     await copyText(body.querySelector("#fw-text").value);
@@ -1045,7 +1129,7 @@ async function openClientDetailSheet(clientId, onChanged, openProSheet) {
 // TAB 3: УСЛУГИ И ГРАФИК
 // =====================================================================
 
-async function renderCatalogTab(container) {
+async function renderCatalogTab(container, { onOpenQrStudio } = {}) {
   let sub = "services";
 
   async function draw() {
@@ -1102,11 +1186,11 @@ async function renderCatalogTab(container) {
           </div>`
         : `<div class="empty-state">Услуг пока нет</div>`;
 
-      container.querySelector("#btn-add-svc").addEventListener("click", () => openServiceSheet(null, () => draw()));
+      container.querySelector("#btn-add-svc").addEventListener("click", () => openServiceSheet(null, () => draw(), { onOpenQrStudio }));
       slot.querySelectorAll("[data-edit-svc]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const svc = services.find((x) => x.id === Number(btn.dataset.editSvc));
-          if (svc) openServiceSheet(svc, () => draw());
+          if (svc) openServiceSheet(svc, () => draw(), { onOpenQrStudio });
         });
       });
     } else {
@@ -1182,7 +1266,7 @@ async function renderCatalogTab(container) {
   await draw();
 }
 
-function openServiceSheet(svc, onSaved) {
+function openServiceSheet(svc, onSaved, { onOpenQrStudio } = {}) {
   const isNew = !svc;
   const body = openSheet(`
     <h3 style="margin:0 0 14px; font-size:18px; font-weight:700;">${isNew ? "Новая услуга" : "Редактировать услугу"}</h3>
@@ -1212,9 +1296,62 @@ function openServiceSheet(svc, onSaved) {
            </div>`
         : ""
     }
+    ${!isNew && svc.is_active ? `<div id="sv-qr-slot"></div>` : ""}
     <button id="sv-save" class="btn btn-primary btn-full" style="margin-top:8px;">Сохранить</button>
     ${!isNew ? `<button id="sv-del" class="btn btn-danger btn-full" style="margin-top:8px;">Удалить услугу</button>` : ""}
   `);
+
+  if (!isNew && svc.is_active) {
+    const slot = body.querySelector("#sv-qr-slot");
+    apiFetch("/api/master/links")
+      .then((ld) => {
+        if (!slot || !slot.isConnected) return;
+        const entry = (ld.services || []).find((x) => x.id === svc.id);
+        if (!entry) return;
+        const target = ld.links?.bot ? "bot" : "webapp";
+        const url = entry.links[target] || entry.links.primary || entry.links.webapp;
+        const matrix = entry.qr_matrices[target] || entry.qr_matrices.bot || entry.qr_matrices.webapp;
+        slot.innerHTML = `
+          <div class="qr-inline-sheet-card" style="margin-top:10px;">
+            <button id="sv-qr-thumb" type="button" class="qr-thumb-btn" title="Увеличить QR-код" aria-label="Открыть QR-код услуги во весь экран">
+              ${renderQrMatrixSvg(matrix, { size: 72, style: "rounded", includeBrand: true })}
+            </button>
+            <div class="qr-inline-sheet-meta">
+              <div class="qr-inline-sheet-title">Прямая ссылка и QR услуги</div>
+              <div class="qr-inline-sheet-url tnum">${esc(url)}</div>
+              <div class="qr-inline-sheet-actions">
+                <button id="sv-qr-copy" type="button" class="btn btn-secondary btn-sm">${icon("copy", 13)}<span>Копировать</span></button>
+                <button id="sv-qr-studio" type="button" class="btn btn-secondary btn-sm">${icon("qr", 13)}<span>QR-студия</span></button>
+              </div>
+            </div>
+          </div>
+        `;
+        slot.querySelector("#sv-qr-thumb")?.addEventListener("click", () => {
+          haptic();
+          openFullscreenQrSheet({
+            matrix,
+            style: "rounded",
+            includeBrand: true,
+            master: ld.master,
+            service: svc,
+            url,
+            target,
+            showBranding: ld.show_branding,
+          });
+        });
+        slot.querySelector("#sv-qr-copy")?.addEventListener("click", async () => {
+          await copyText(url);
+          haptic();
+          toast("Ссылка на услугу скопирована");
+        });
+        slot.querySelector("#sv-qr-studio")?.addEventListener("click", () => {
+          haptic();
+          closeSheet();
+          onOpenQrStudio?.(svc.id);
+        });
+      })
+      .catch(() => {});
+  }
 
   body.querySelector("#sv-save").addEventListener("click", async () => {
     try {
@@ -1512,7 +1649,16 @@ async function downloadCsv(kind) {
 
 async function renderProfileTab(
   container,
-  { openProSheet, refreshBootstrap, onPreviewAsClient, onMasterArchived, initialProfileSub, onConsumeProfileSub }
+  {
+    openProSheet,
+    refreshBootstrap,
+    onPreviewAsClient,
+    onMasterArchived,
+    initialProfileSub,
+    onConsumeProfileSub,
+    initialQrServiceId,
+    onConsumeQrServiceId,
+  }
 ) {
   let sub = initialProfileSub || "card"; // 'card' | 'links' | 'settings'
   if (initialProfileSub) {
@@ -1520,7 +1666,10 @@ async function renderProfileTab(
   }
   let dash = null;
   let linksData = null;
-  let qrServiceId = null;
+  let qrServiceId = initialQrServiceId || null;
+  if (initialQrServiceId) {
+    onConsumeQrServiceId?.();
+  }
   let qrTarget = "bot"; // 'bot' | 'webapp'
   let qrStyle = "rounded"; // 'rounded' | 'classic' | 'dots'
   let qrBrand = true;
@@ -2320,19 +2469,69 @@ async function renderProfileTab(
   await draw();
 }
 
-function openFullscreenQrSheet({ matrix, style = "rounded", includeBrand = true, master, service = null, url }) {
+async function sendStudioQrToBot({
+  matrix,
+  style = "rounded",
+  includeBrand = true,
+  master,
+  service = null,
+  url,
+  target = "bot",
+  showBranding = true,
+}) {
+  const niches = state.bootstrap?.niches || [];
+  const nicheMeta = niches.find((n) => n.key === master?.niche);
+  const nicheLabel = nicheMeta ? cleanNicheLabel(nicheMeta.label) : master?.niche || "";
+  const card = await renderQrCardCanvasPng({
+    matrix,
+    style,
+    includeBrand,
+    masterName: master?.display_name || "Специалист",
+    businessTitle: master?.business_title || "",
+    nicheLabel,
+    serviceName: service?.name || "",
+    servicePrice: service?.price ?? null,
+    urlLabel: url,
+    showBranding,
+  });
+  return apiFetch("/api/master/qr/send", {
+    method: "POST",
+    body: {
+      service_id: service?.id || null,
+      target,
+      image_base64: card.base64,
+    },
+  });
+}
+
+export function openFullscreenQrSheet({
+  matrix,
+  style = "rounded",
+  includeBrand = true,
+  master,
+  service = null,
+  url,
+  target = "bot",
+  title = null,
+  subtitle = null,
+  showBranding = true,
+}) {
+  const heading = title || master?.display_name || "QR-код для записи";
+  const subText =
+    subtitle ||
+    (service ? `${service.name} · ${formatRub(service.price)}` : master?.business_title || "");
   const body = openSheet(`
     <div style="text-align:center;">
-      <div style="font-size:18px; font-weight:700;">${esc(master.display_name)}</div>
-      <div class="muted" style="font-size:13px; margin-top:2px;">
-        ${service ? `${esc(service.name)} · ${formatRub(service.price)}` : esc(master.business_title)}
-      </div>
+      <div style="font-size:18px; font-weight:700;">${esc(heading)}</div>
+      ${subText ? `<div class="muted" style="font-size:13px; margin-top:2px;">${esc(subText)}</div>` : ""}
       <div class="qr-fullscreen-frame">
-        ${renderQrMatrixSvg(matrix, { size: 248, style, includeBrand })}
+        ${renderQrMatrixSvg(matrix, { size: 236, style, includeBrand })}
       </div>
       <div class="qr-fullscreen-url tnum">${esc(url)}</div>
-      <div class="btn-row" style="margin-top:14px;">
+      <div class="qr-fs-actions">
         <button id="qr-fs-copy" type="button" class="btn btn-secondary">${icon("copy", 14)}<span>Копировать</span></button>
+        <button id="qr-fs-share" type="button" class="btn btn-secondary">${icon("share", 14)}<span>Поделиться</span></button>
+        <button id="qr-fs-send" type="button" class="btn btn-secondary">${icon("send", 14)}<span>В чат бота</span></button>
         <button id="qr-fs-done" type="button" class="btn btn-primary">Готово</button>
       </div>
     </div>
@@ -2341,6 +2540,31 @@ function openFullscreenQrSheet({ matrix, style = "rounded", includeBrand = true,
     await copyText(url);
     haptic();
     toast("Ссылка скопирована");
+  });
+  body.querySelector("#qr-fs-share")?.addEventListener("click", async () => {
+    const label = service
+      ? `Запись на «${service.name}» (${formatRub(service.price)}):`
+      : `Записаться ко мне онлайн (${master?.display_name || "Ритм"}):`;
+    haptic();
+    await openTelegramShare(url, label, () => toast("Ссылка скопирована"));
+  });
+  withSubmitLock(body.querySelector("#qr-fs-send"), async () => {
+    try {
+      const res = await sendStudioQrToBot({
+        matrix,
+        style,
+        includeBrand,
+        master,
+        service,
+        url,
+        target,
+        showBranding,
+      });
+      haptic();
+      toast(res.message || "QR-визитка отправлена в чат бота");
+    } catch (err) {
+      toast(err.message, true);
+    }
   });
   body.querySelector("#qr-fs-done")?.addEventListener("click", closeSheet);
 }

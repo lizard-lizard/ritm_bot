@@ -94,6 +94,7 @@ async def run_bot() -> None:
             [
                 BotCommand(command="start", description="Запуск / Главный экран"),
                 BotCommand(command="menu", description="Кабинет мастера / Мои записи"),
+                BotCommand(command="link", description="Моя ссылка и QR-код для записи"),
                 BotCommand(command="pro", description="Тариф Free / Pro и подписка"),
                 BotCommand(command="cancel", description="Отменить текущее действие"),
             ]
