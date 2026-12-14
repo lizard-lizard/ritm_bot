@@ -20,6 +20,7 @@ from bot.db.models import (
     Service,
     WorkingHours,
 )
+from bot.services.moderation import check_slug_moderation
 
 
 class SlotConflictError(Exception):
@@ -97,6 +98,9 @@ def _row_to_master(row: aiosqlite.Row) -> Master:
         is_accepting_bookings=bool(row["is_accepting_bookings"]) if "is_accepting_bookings" in keys else True,
         is_archived=bool(row["is_archived"]) if "is_archived" in keys else False,
         archived_at=row["archived_at"] if "archived_at" in keys else None,
+        is_banned=bool(row["is_banned"]) if "is_banned" in keys else False,
+        ban_reason=str(row["ban_reason"] or "") if "ban_reason" in keys else "",
+        banned_at=row["banned_at"] if "banned_at" in keys else None,
     )
 
 
@@ -228,7 +232,7 @@ class CRMRepository:
         resolved_bio = bio.strip() if bio.strip() else preset.default_bio
 
         if existing is not None:
-            if not existing.is_archived:
+            if not existing.is_archived or existing.is_banned:
                 return existing
             await self.conn.execute(
                 """
@@ -341,7 +345,7 @@ class CRMRepository:
         return await self.get_master_by_id(master_id)
 
     async def update_master_slug(self, master_id: int, raw_slug: str) -> tuple[bool, str, Master | None]:
-        """Validate and update master's unique booking slug."""
+        """Validate, moderate, and update master's unique booking slug."""
         candidate = raw_slug.strip().lower()
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,31}", candidate):
             return (
@@ -351,6 +355,10 @@ class CRMRepository:
             )
         if "__s_" in candidate:
             return False, "Адрес не может содержать служебную комбинацию __s_", None
+
+        mod = check_slug_moderation(candidate)
+        if not mod.allowed:
+            return False, mod.reason, None
 
         cur = await self.conn.execute(
             "SELECT id FROM masters WHERE slug = ? AND id != ?",
@@ -395,29 +403,6 @@ class CRMRepository:
             await self.conn.execute(f"UPDATE masters SET {', '.join(fields)} WHERE id = ?", params)
             await self.conn.commit()
         return await self.get_master_by_id(master_id)
-
-    async def update_master_slug(self, master_id: int, raw_slug: str) -> tuple[bool, str, Master | None]:
-        """Validate and update master's unique booking slug."""
-        candidate = raw_slug.strip().lower()
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,31}", candidate):
-            return (
-                False,
-                "Короткий адрес должен быть длиной 3–32 символа: латиница, цифры, _ или - (начинается с буквы или цифры)",
-                None,
-            )
-        if "__s_" in candidate:
-            return False, "Адрес не может содержать служебную комбинацию __s_", None
-
-        cur = await self.conn.execute(
-            "SELECT id FROM masters WHERE slug = ? AND id != ?",
-            (candidate, master_id),
-        )
-        if await cur.fetchone() is not None:
-            return False, "Этот короткий адрес уже занят — выберите другой", None
-
-        await self.conn.execute("UPDATE masters SET slug = ? WHERE id = ?", (candidate, master_id))
-        await self.conn.commit()
-        return True, "", await self.get_master_by_id(master_id)
 
     async def update_master_plan(
         self,
@@ -580,7 +565,7 @@ class CRMRepository:
     ) -> Master | None:
         """Restore an archived specialist cabinet (optionally switching to a new niche)."""
         existing = await self.get_master_by_tg_id(tg_user_id, include_archived=True)
-        if existing is None or not existing.is_archived:
+        if existing is None or not existing.is_archived or existing.is_banned:
             return None
 
         await self.conn.execute(
@@ -625,7 +610,7 @@ class CRMRepository:
             SELECT m.*, COUNT(s.id) AS services_count, MIN(s.price) AS min_price
             FROM masters m
             INNER JOIN services s ON s.master_id = m.id AND s.is_active = 1
-            WHERE m.is_archived = 0 AND m.is_accepting_bookings = 1
+            WHERE m.is_archived = 0 AND m.is_banned = 0 AND m.is_accepting_bookings = 1
             GROUP BY m.id
             ORDER BY m.display_name COLLATE NOCASE ASC
             """
@@ -2081,6 +2066,8 @@ class CRMRepository:
                     "trial_used": m.trial_used,
                     "is_accepting_bookings": m.is_accepting_bookings,
                     "is_archived": m.is_archived,
+                    "is_banned": m.is_banned,
+                    "ban_reason": m.ban_reason,
                     "services_count": svc_cnt,
                     "clients_count": cli_cnt,
                     "bookings_total": ap["total_appts"],
@@ -2127,6 +2114,16 @@ class CRMRepository:
             {"key": "pro_active", "label": "Тариф Pro сейчас", "count": pro_active_count},
         ]
 
+        open_reports = await self.list_reports(status="open", limit=30)
+        recent_mod_events = await self.list_moderation_events(limit=30)
+        banned_masters_count = sum(1 for m in masters_all if m.is_banned)
+        mod_cnt_cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM moderation_events WHERE action = 'blocked' AND created_at >= ?",
+            (period_start_iso,),
+        )
+        mod_cnt_row = await mod_cnt_cur.fetchone()
+        blocked_events_period = int(mod_cnt_row["cnt"] or 0) if mod_cnt_row else 0
+
         return {
             "generated_at": now_iso,
             "days": days,
@@ -2135,6 +2132,9 @@ class CRMRepository:
                 "active_masters": active_masters_count,
                 "accepting_masters": accepting_masters_count,
                 "archived_masters": archived_masters_count,
+                "banned_masters_count": banned_masters_count,
+                "open_reports_count": len(open_reports),
+                "blocked_events_period": blocked_events_period,
                 "active_7d_masters": active_7d_masters,
                 "active_30d_masters": active_30d_masters,
                 "new_masters_period": new_masters_period,
@@ -2168,4 +2168,247 @@ class CRMRepository:
             "masters": master_rows,
             "recent_payments": recent_payments,
             "recent_appointments": recent_appointments,
+            "moderation": {
+                "open_reports_count": len(open_reports),
+                "banned_masters_count": banned_masters_count,
+                "blocked_events_period": blocked_events_period,
+                "open_reports": open_reports,
+                "recent_events": recent_mod_events,
+            },
         }
+
+    # ------------------------------------------------------------------
+    # Moderation, Bans, Reviews & Reports
+    # ------------------------------------------------------------------
+
+    async def log_moderation_event(
+        self,
+        tg_user_id: int,
+        *,
+        master_id: int | None = None,
+        source: str,
+        field_name: str = "",
+        category: str,
+        snippet: str = "",
+        action: str = "blocked",
+    ) -> int:
+        now_iso = format_utc(utc_now())
+        cur = await self.conn.execute(
+            """
+            INSERT INTO moderation_events (tg_user_id, master_id, source, field_name, category, snippet, action, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tg_user_id, master_id, source[:40], field_name[:40], category[:40], snippet[:160], action[:32], now_iso),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid)
+
+    async def set_master_ban(self, master_id: int, *, banned: bool, reason: str = "") -> Master | None:
+        existing = await self.get_master_by_id(master_id)
+        if existing is None:
+            return None
+        now_iso = format_utc(utc_now())
+        if banned:
+            await self.conn.execute(
+                """
+                UPDATE masters
+                SET is_banned = 1, ban_reason = ?, banned_at = ?, is_accepting_bookings = 0
+                WHERE id = ?
+                """,
+                (reason.strip()[:240], now_iso, master_id),
+            )
+        else:
+            await self.conn.execute(
+                """
+                UPDATE masters
+                SET is_banned = 0, ban_reason = '', banned_at = NULL, is_accepting_bookings = 1
+                WHERE id = ?
+                """,
+                (master_id,),
+            )
+        await self.conn.commit()
+        return await self.get_master_by_id(master_id)
+
+    async def get_review_by_id(self, review_id: int) -> Review | None:
+        cur = await self.conn.execute(
+            """
+            SELECT r.*, c.name AS client_name, a.service_name AS service_name
+            FROM reviews r
+            INNER JOIN clients c ON c.id = r.client_id
+            INNER JOIN appointments a ON a.id = r.appointment_id
+            WHERE r.id = ?
+            """,
+            (review_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return Review(
+            id=int(row["id"]),
+            master_id=int(row["master_id"]),
+            client_id=int(row["client_id"]),
+            appointment_id=int(row["appointment_id"]),
+            client_name=str(row["client_name"]),
+            service_name=str(row["service_name"]),
+            rating=int(row["rating"]),
+            comment=str(row["comment"] or ""),
+            created_at=str(row["created_at"]),
+        )
+
+    async def delete_review(self, review_id: int) -> bool:
+        cur = await self.conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def create_report(
+        self,
+        *,
+        reporter_tg_user_id: int,
+        target_type: str,
+        target_id: int,
+        master_id: int | None,
+        reason: str,
+        details: str = "",
+    ) -> tuple[bool, str, int | None]:
+        cur = await self.conn.execute(
+            """
+            SELECT id FROM reports
+            WHERE reporter_tg_user_id = ? AND target_type = ? AND target_id = ? AND status = 'open'
+            """,
+            (reporter_tg_user_id, target_type, target_id),
+        )
+        if await cur.fetchone() is not None:
+            return False, "Вы уже отправили жалобу — она находится на проверке", None
+
+        now_iso = format_utc(utc_now())
+        ins = await self.conn.execute(
+            """
+            INSERT INTO reports (reporter_tg_user_id, target_type, target_id, master_id, reason, details, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+            """,
+            (reporter_tg_user_id, target_type, target_id, master_id, reason[:32], details[:300], now_iso),
+        )
+        await self.conn.commit()
+        return True, "", int(ins.lastrowid)
+
+    async def get_report(self, report_id: int) -> dict[str, object] | None:
+        cur = await self.conn.execute(
+            """
+            SELECT
+                rp.*,
+                m.display_name AS master_name, m.business_title AS master_business_title,
+                m.slug AS master_slug, m.tg_user_id AS master_tg_user_id,
+                rv.rating AS review_rating, rv.comment AS review_comment
+            FROM reports rp
+            LEFT JOIN masters m ON m.id = rp.master_id
+            LEFT JOIN reviews rv ON rp.target_type = 'review' AND rv.id = rp.target_id
+            WHERE rp.id = ?
+            """,
+            (report_id,),
+        )
+        r = await cur.fetchone()
+        if r is None:
+            return None
+        return {
+            "id": int(r["id"]),
+            "reporter_tg_user_id": int(r["reporter_tg_user_id"]),
+            "target_type": str(r["target_type"]),
+            "target_id": int(r["target_id"]),
+            "master_id": int(r["master_id"]) if r["master_id"] is not None else None,
+            "master_name": str(r["master_name"] or ""),
+            "master_business_title": str(r["master_business_title"] or ""),
+            "master_slug": str(r["master_slug"] or ""),
+            "master_tg_user_id": int(r["master_tg_user_id"]) if r["master_tg_user_id"] is not None else None,
+            "review_rating": int(r["review_rating"]) if r["review_rating"] is not None else None,
+            "review_comment": str(r["review_comment"] or ""),
+            "reason": str(r["reason"]),
+            "details": str(r["details"] or ""),
+            "status": str(r["status"]),
+            "resolved_by": str(r["resolved_by"] or ""),
+            "created_at": str(r["created_at"]),
+            "resolved_at": r["resolved_at"],
+        }
+
+    async def list_reports(self, *, status: str | None = "open", limit: int = 30) -> list[dict[str, object]]:
+        where = "WHERE rp.status = ?" if status else ""
+        params: list[object] = [status, limit] if status else [limit]
+        cur = await self.conn.execute(
+            f"""
+            SELECT
+                rp.*,
+                m.display_name AS master_name, m.business_title AS master_business_title,
+                m.slug AS master_slug, m.tg_user_id AS master_tg_user_id,
+                rv.rating AS review_rating, rv.comment AS review_comment
+            FROM reports rp
+            LEFT JOIN masters m ON m.id = rp.master_id
+            LEFT JOIN reviews rv ON rp.target_type = 'review' AND rv.id = rp.target_id
+            {where}
+            ORDER BY rp.created_at DESC
+            LIMIT ?
+            """,
+            params,
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "reporter_tg_user_id": int(r["reporter_tg_user_id"]),
+                "target_type": str(r["target_type"]),
+                "target_id": int(r["target_id"]),
+                "master_id": int(r["master_id"]) if r["master_id"] is not None else None,
+                "master_name": str(r["master_name"] or "Удалённый мастер"),
+                "master_business_title": str(r["master_business_title"] or ""),
+                "master_slug": str(r["master_slug"] or ""),
+                "review_rating": int(r["review_rating"]) if r["review_rating"] is not None else None,
+                "review_comment": str(r["review_comment"] or ""),
+                "reason": str(r["reason"]),
+                "details": str(r["details"] or ""),
+                "status": str(r["status"]),
+                "resolved_by": str(r["resolved_by"] or ""),
+                "created_at": str(r["created_at"]),
+                "resolved_at": r["resolved_at"],
+            }
+            for r in rows
+        ]
+
+    async def resolve_report(self, report_id: int, *, status: str, resolved_by: str) -> bool:
+        now_iso = format_utc(utc_now())
+        cur = await self.conn.execute(
+            """
+            UPDATE reports
+            SET status = ?, resolved_by = ?, resolved_at = ?
+            WHERE id = ?
+            """,
+            (status, resolved_by[:64], now_iso, report_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def list_moderation_events(self, *, limit: int = 30) -> list[dict[str, object]]:
+        cur = await self.conn.execute(
+            """
+            SELECT e.*, m.display_name AS master_name, m.slug AS master_slug
+            FROM moderation_events e
+            LEFT JOIN masters m ON m.id = e.master_id
+            ORDER BY e.created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "tg_user_id": int(r["tg_user_id"]),
+                "master_id": int(r["master_id"]) if r["master_id"] is not None else None,
+                "master_name": str(r["master_name"] or ""),
+                "master_slug": str(r["master_slug"] or ""),
+                "source": str(r["source"]),
+                "field_name": str(r["field_name"] or ""),
+                "category": str(r["category"]),
+                "snippet": str(r["snippet"] or ""),
+                "action": str(r["action"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]

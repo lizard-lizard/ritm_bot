@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS masters (
     is_accepting_bookings INTEGER NOT NULL DEFAULT 1,
     is_archived INTEGER NOT NULL DEFAULT 0,
     archived_at TEXT NULL,
+    is_banned INTEGER NOT NULL DEFAULT 0,
+    ban_reason TEXT NOT NULL DEFAULT '',
+    banned_at TEXT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -138,6 +141,35 @@ CREATE INDEX IF NOT EXISTS idx_appointments_master_start ON appointments(master_
 CREATE INDEX IF NOT EXISTS idx_appointments_status_start ON appointments(status, start_utc);
 CREATE INDEX IF NOT EXISTS idx_appointments_client ON appointments(client_id, start_utc);
 CREATE INDEX IF NOT EXISTS idx_reviews_master ON reviews(master_id, created_at);
+
+CREATE TABLE IF NOT EXISTS moderation_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_user_id INTEGER NOT NULL,
+    master_id INTEGER NULL REFERENCES masters(id) ON DELETE SET NULL,
+    source TEXT NOT NULL,
+    field_name TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL,
+    snippet TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT 'blocked',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reporter_tg_user_id INTEGER NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id INTEGER NOT NULL,
+    master_id INTEGER NULL REFERENCES masters(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mod_events_created ON moderation_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at);
 """
 
 
@@ -173,6 +205,9 @@ class Database:
             ("is_accepting_bookings", "INTEGER NOT NULL DEFAULT 1"),
             ("is_archived", "INTEGER NOT NULL DEFAULT 0"),
             ("archived_at", "TEXT NULL"),
+            ("is_banned", "INTEGER NOT NULL DEFAULT 0"),
+            ("ban_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("banned_at", "TEXT NULL"),
         )
         for col_name, col_def in migrations:
             if col_name not in existing_cols:

@@ -16,7 +16,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/static/styles.css?v=1" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -201,6 +201,7 @@
                 <option value="pro">Только Pro</option>
                 <option value="free">Только Free</option>
                 <option value="archived">В архиве</option>
+                <option value="banned">Заблокированы</option>
               </select>
               <select id="filter-niche" class="select-input" aria-label="Фильтр по нише">
                 <option value="all">Все ниши</option>
@@ -231,6 +232,31 @@
           <div id="masters-empty" class="empty-state hidden">
             По выбранным фильтрам мастера не найдены.
           </div>
+        </section>
+
+        <!-- Moderation & Safety -->
+        <section class="feeds-grid" id="moderation-section" aria-label="Модерация и безопасность">
+          <article class="card">
+            <div class="card-head compact">
+              <div>
+                <h2 class="card-title">Открытые жалобы</h2>
+                <p class="card-subtitle">Сигналы пользователей на профили и отзывы</p>
+              </div>
+              <span id="open-reports-pill" class="badge badge-free">0</span>
+            </div>
+            <div id="open-reports-list" class="feed-list"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-head compact">
+              <div>
+                <h2 class="card-title">Журнал автоцензуры и модерации</h2>
+                <p class="card-subtitle">Блокировки спама, мата и действия администратора</p>
+              </div>
+              <span id="mod-events-pill" class="badge badge-free">0</span>
+            </div>
+            <div id="mod-events-list" class="feed-list"></div>
+          </article>
         </section>
 
         <!-- Recent Activity Feeds -->
@@ -287,9 +313,39 @@
       </div>
     </div>
 
+    <!-- Ban Master Modal -->
+    <div id="ban-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ban-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <div>
+            <h3 id="ban-modal-title" class="modal-title">Заблокировать мастера</h3>
+            <p id="ban-modal-subtitle" class="modal-subtitle"></p>
+          </div>
+          <button type="button" id="ban-modal-close" class="icon-btn" aria-label="Закрыть"></button>
+        </div>
+
+        <label class="field-label" for="ban-reason-input">Причина блокировки</label>
+        <textarea
+          id="ban-reason-input"
+          class="text-input ban-textarea"
+          maxlength="240"
+          placeholder="Например: спам, запрещённые услуги или оскорбления"
+        ></textarea>
+
+        <p class="modal-hint" style="margin-top:10px;">
+          Профиль скроется из каталога и записи, а мастер получит уведомление в Telegram.
+        </p>
+
+        <div class="modal-actions">
+          <button type="button" id="ban-cancel-btn" class="btn btn-ghost">Отмена</button>
+          <button type="button" id="ban-confirm-btn" class="btn btn-danger-solid">Заблокировать</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="/static/app.js?v=1"></script>
+  <script src="/static/app.js?v=2"></script>
 </body>
 </html>

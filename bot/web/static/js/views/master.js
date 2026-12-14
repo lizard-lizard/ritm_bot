@@ -1929,6 +1929,14 @@ async function renderProfileTab(
         </div>
       </div>
 
+      ${
+        m.is_banned
+          ? `<div class="notice-box-danger">
+               <strong>Профиль ограничен модерацией</strong>${m.ban_reason ? `: ${esc(m.ban_reason)}` : ""}. Новые записи и редактирование публичных полей временно отключены.
+             </div>`
+          : ""
+      }
+
       <div class="seg-control seg-control-full">
         <button type="button" class="seg-btn ${sub === "card" ? "active" : ""}" data-psub="card">Профиль</button>
         <button type="button" class="seg-btn ${sub === "links" ? "active" : ""}" data-psub="links">Ссылки и QR</button>

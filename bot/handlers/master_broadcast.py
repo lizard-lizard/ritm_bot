@@ -13,6 +13,7 @@ from bot.keyboards.callbacks import BroadcastCB
 from bot.keyboards.common_kb import cancel_fsm_kb
 from bot.keyboards.master_kb import broadcast_confirm_kb, broadcast_segment_kb
 from bot.services.freemium import PlanGuard
+from bot.services.moderation import check_text, sanitize_text
 from bot.services.notifications import esc, safe_edit_text, safe_send_message
 from bot.states.forms import BroadcastFSM
 
@@ -37,6 +38,9 @@ async def cb_broadcast_menu(
     master = await repo.get_master_by_tg_id(callback.from_user.id)
     if master is None:
         await callback.answer()
+        return
+    if master.is_banned:
+        await callback.answer("Профиль ограничен модерацией", show_alert=True)
         return
     if not plan_guard.can_broadcast(master):
         kb = InlineKeyboardMarkup(
@@ -91,10 +95,24 @@ async def cb_broadcast_pick_segment(
 
 
 @router.message(BroadcastFSM.compose_text)
-async def msg_broadcast_preview(message: Message, state: FSMContext) -> None:
-    text = (message.text or "").strip()
+async def msg_broadcast_preview(message: Message, state: FSMContext, repo: CRMRepository) -> None:
+    assert message.from_user is not None
+    text = sanitize_text(message.text, max_len=1500, multiline=True)
     if len(text) < 3 or len(text) > 1500:
         await message.answer("Текст должен быть от 3 до 1500 символов:")
+        return
+    master = await repo.get_master_by_tg_id(message.from_user.id)
+    if master and master.is_banned:
+        await state.clear()
+        await message.answer("⛔ Ваш профиль специалиста ограничен модерацией.")
+        return
+    mod = check_text(text, field_label="Текст рассылки", allow_links=True)
+    if not mod.allowed:
+        await repo.log_moderation_event(
+            message.from_user.id, master_id=master.id if master else None,
+            source="bot_broadcast", field_name="Текст рассылки", category=mod.category, snippet=mod.matched,
+        )
+        await message.answer(f"⚠️ {esc(mod.reason)}. Исправьте текст и отправьте заново:")
         return
     data = await state.get_data()
     await state.update_data(bc_text=text)

@@ -1605,6 +1605,65 @@ body.theme-dark .panel .slug-input {
   padding: 0 8px;
 }
 
+/* Moderation, Ban Banner & Client Reporting */
+.notice-box-danger {
+  background: var(--red-soft);
+  border: 0.5px solid rgba(220, 38, 38, 0.3);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--red);
+  margin-bottom: 12px;
+}
+
+.report-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.report-link-btn:active {
+  background: var(--surface-muted);
+  color: var(--red);
+}
+
+.reason-chip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.reason-chip {
+  text-align: left;
+  border: 1px solid var(--separator);
+  background: var(--surface-muted);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  padding: 10px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.reason-chip.active {
+  background: var(--red-soft);
+  border-color: var(--red);
+  color: var(--red);
+  font-weight: 600;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sheet,
   .spinner,

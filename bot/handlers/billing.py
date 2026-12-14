@@ -21,6 +21,7 @@ from bot.services.freemium import (
     is_pro,
     pro_until_str,
 )
+from bot.services.moderation import REPORT_REASONS, sanitize_text
 from bot.services.notifications import esc, safe_edit_text, safe_send_message
 from bot.states.forms import PromoFSM
 
@@ -296,3 +297,117 @@ async def cmd_admin_grant_pro(
         updated.tg_user_id,
         f"🎁 Вам выдан тариф <b>Pro</b> на {days} дн. (активен до {pro_until_str(updated)})!",
     )
+
+
+async def _find_master_by_arg(repo: CRMRepository, ref: str):
+    if ref.lstrip("-").isdigit():
+        return await repo.get_master_by_tg_id(int(ref), include_archived=True)
+    return await repo.get_master_by_slug(ref.strip().lower())
+
+
+@router.message(Command("ban_master"))
+async def cmd_admin_ban_master(
+    message: Message,
+    command: CommandObject,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
+    """Admin command: /ban_master <tg_id_or_slug> [причина]."""
+    assert message.from_user is not None
+    if message.from_user.id not in settings.admin_ids:
+        return
+    raw_args = (command.args or "").strip()
+    if not raw_args:
+        await message.answer("Использование: <code>/ban_master &lt;tg_id_или_slug&gt; [причина]</code>")
+        return
+    parts = raw_args.split(maxsplit=1)
+    ref = parts[0]
+    reason = sanitize_text(parts[1], max_len=240) if len(parts) > 1 else "Нарушение правил платформы"
+    master = await _find_master_by_arg(repo, ref)
+    if master is None:
+        await message.answer("Мастер не найден.")
+        return
+    updated = await repo.set_master_ban(master.id, banned=True, reason=reason)
+    assert updated is not None
+    await repo.log_moderation_event(
+        updated.tg_user_id,
+        master_id=updated.id,
+        source="bot_admin",
+        field_name="account",
+        category="admin_ban",
+        snippet=reason,
+        action="banned",
+    )
+    await message.answer(
+        f"⛔ Мастер <b>{esc(updated.display_name)}</b> (/{esc(updated.slug)}) заблокирован.\nПричина: {esc(reason)}"
+    )
+    await safe_send_message(
+        message.bot,
+        updated.tg_user_id,
+        f"⛔ <b>Ваш профиль специалиста в Ритм ограничен модерацией.</b>\nПричина: {esc(reason)}",
+    )
+
+
+@router.message(Command("unban_master"))
+async def cmd_admin_unban_master(
+    message: Message,
+    command: CommandObject,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
+    """Admin command: /unban_master <tg_id_or_slug>."""
+    assert message.from_user is not None
+    if message.from_user.id not in settings.admin_ids:
+        return
+    ref = (command.args or "").strip()
+    if not ref:
+        await message.answer("Использование: <code>/unban_master &lt;tg_id_или_slug&gt;</code>")
+        return
+    master = await _find_master_by_arg(repo, ref)
+    if master is None:
+        await message.answer("Мастер не найден.")
+        return
+    updated = await repo.set_master_ban(master.id, banned=False)
+    assert updated is not None
+    await repo.log_moderation_event(
+        updated.tg_user_id,
+        master_id=updated.id,
+        source="bot_admin",
+        field_name="account",
+        category="admin_unban",
+        snippet="Разблокировка через /unban_master",
+        action="unbanned",
+    )
+    await message.answer(f"✅ Блокировка снята с <b>{esc(updated.display_name)}</b> (/{esc(updated.slug)}).")
+    await safe_send_message(
+        message.bot,
+        updated.tg_user_id,
+        "✅ <b>Ограничение с вашего профиля специалиста в Ритм снято.</b>",
+    )
+
+
+@router.message(Command("reports"))
+async def cmd_admin_reports(
+    message: Message,
+    repo: CRMRepository,
+    settings: Settings,
+) -> None:
+    """Admin command: list open moderation reports."""
+    assert message.from_user is not None
+    if message.from_user.id not in settings.admin_ids:
+        return
+    reports = await repo.list_reports(status="open", limit=15)
+    if not reports:
+        await message.answer("✅ Открытых жалоб нет.")
+        return
+    lines = [f"🚩 <b>Открытые жалобы ({len(reports)}):</b>\n"]
+    for rp in reports:
+        reason_lbl = REPORT_REASONS.get(str(rp["reason"]), str(rp["reason"]))
+        target_lbl = f"отзыв #{rp['target_id']}" if rp["target_type"] == "review" else f"/{rp['master_slug']}"
+        snippet_txt = str(rp["review_comment"] or rp["details"])[:90]
+        lines.append(
+            f"• <b>#{rp['id']}</b> · {esc(target_lbl)} · {esc(reason_lbl)}"
+            + (f"\n  «{esc(snippet_txt)}»" if snippet_txt else "")
+        )
+    lines.append("\nДля обработки откройте сайт аналитики и модерации.")
+    await message.answer("\n".join(lines))

@@ -186,10 +186,76 @@ function groupSlotsByPeriod(slots) {
   return groups.filter((g) => g.items.length > 0);
 }
 
+const REPORT_REASON_OPTIONS = [
+  ["profanity", "Мат или оскорбления"],
+  ["spam", "Спам или реклама"],
+  ["fraud", "Мошенничество / обман"],
+  ["adult", "Запрещённый контент (18+)"],
+  ["other", "Другое нарушение"],
+];
+
+function openReportSheet({ targetType, targetId, title }) {
+  let chosenReason = "profanity";
+  const body = openSheet(`
+    <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
+      <span style="color:var(--red); display:inline-flex;">${icon("flag", 17)}</span>
+      <h3 style="margin:0; font-size:18px; font-weight:700;">Пожаловаться</h3>
+    </div>
+    <p class="muted" style="font-size:13px; margin:0 0 12px;">${esc(title)}</p>
+    <div class="reason-chip-list" id="rp-reasons">
+      ${REPORT_REASON_OPTIONS.map(
+        ([key, label]) => `
+        <button type="button" class="reason-chip ${key === chosenReason ? "active" : ""}" data-rp-reason="${key}">
+          ${esc(label)}
+        </button>`
+      ).join("")}
+    </div>
+    <div class="field" style="margin-top:12px;">
+      <label>Комментарий (необязательно)</label>
+      <textarea id="rp-details" class="textarea" maxlength="300" placeholder="Опишите коротко, что нарушено…"></textarea>
+    </div>
+    <div class="btn-row">
+      <button id="rp-cancel" type="button" class="btn btn-secondary">Отмена</button>
+      <button id="rp-send" type="button" class="btn btn-danger">Отправить жалобу</button>
+    </div>
+  `);
+
+  body.querySelectorAll("[data-rp-reason]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      chosenReason = btn.dataset.rpReason;
+      haptic();
+      body.querySelectorAll("[data-rp-reason]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.rpReason === chosenReason);
+      });
+    });
+  });
+
+  body.querySelector("#rp-cancel")?.addEventListener("click", closeSheet);
+  withSubmitLock(body.querySelector("#rp-send"), async () => {
+    try {
+      const details = body.querySelector("#rp-details")?.value || "";
+      const res = await apiFetch("/api/public/report", {
+        method: "POST",
+        body: {
+          target_type: targetType,
+          target_id: targetId,
+          reason: chosenReason,
+          details,
+        },
+      });
+      haptic();
+      closeSheet();
+      toast(res.message || "Жалоба отправлена на проверку");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
 async function openReviewsSheet(slug, masterName) {
   const data = await apiFetch(`/api/public/master/${encodeURIComponent(slug)}/reviews`);
   const reviews = data.reviews || [];
-  openSheet(`
+  const body = openSheet(`
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
       <h3 style="margin:0; font-size:18px; font-weight:700;">Отзывы · ${esc(masterName)}</h3>
       ${
@@ -209,7 +275,12 @@ async function openReviewsSheet(slug, masterName) {
                   <strong style="font-size:14px;">${esc(r.client_name)}</strong>
                   <span class="rating-inline tnum">${icon("starFilled", 12)}<span>${r.rating}.0</span></span>
                 </div>
-                <div class="muted" style="font-size:12px;">${esc(r.service_name)}</div>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                  <div class="muted" style="font-size:12px;">${esc(r.service_name)}</div>
+                  <button type="button" class="report-link-btn" data-report-review="${r.id}">
+                    ${icon("flag", 12)}<span>Пожаловаться</span>
+                  </button>
+                </div>
                 ${r.comment ? `<div style="font-size:14px; margin-top:2px;">${esc(r.comment)}</div>` : ""}
               </div>
             `
@@ -219,6 +290,17 @@ async function openReviewsSheet(slug, masterName) {
         : `<div class="empty-state">Проверенных отзывов пока нет.</div>`
     }
   `);
+
+  body.querySelectorAll("[data-report-review]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const reviewId = Number(btn.dataset.reportReview);
+      openReportSheet({
+        targetType: "review",
+        targetId: reviewId,
+        title: `Отзыв на странице «${masterName}»`,
+      });
+    });
+  });
 }
 
 async function renderBookingFlow(container, { targetSlug, targetServiceId, onConsumeServiceId, onSwitchTab, onBooked }) {
@@ -445,10 +527,22 @@ async function renderBookingFlow(container, { targetSlug, targetServiceId, onCon
           ? `<div class="muted" style="text-align:center; font-size:12px; margin-top:24px;">Онлайн-запись работает на Ритм</div>`
           : ""
       }
+      <div style="display:flex; justify-content:center; margin-top:12px;">
+        <button id="cl-report-master" type="button" class="report-link-btn">
+          ${icon("flag", 12)}<span>Пожаловаться на профиль</span>
+        </button>
+      </div>
     `;
 
     container.querySelector("#cl-back-search")?.addEventListener("click", () => onSwitchTab("search"));
     container.querySelector("#cl-open-reviews")?.addEventListener("click", () => openReviewsSheet(m.slug, m.display_name));
+    container.querySelector("#cl-report-master")?.addEventListener("click", () => {
+      openReportSheet({
+        targetType: "master",
+        targetId: m.id,
+        title: `Профиль специалиста «${m.display_name}»`,
+      });
+    });
 
     container.querySelector("#cl-change-svc")?.addEventListener("click", () => {
       selectedSvc = null;

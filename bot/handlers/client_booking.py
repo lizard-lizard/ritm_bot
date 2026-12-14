@@ -20,6 +20,7 @@ from bot.keyboards.client_kb import (
     client_slots_kb,
 )
 from bot.services.freemium import PlanGuard
+from bot.services.moderation import check_text, sanitize_text
 from bot.services.notifications import (
     esc,
     format_appointment_card_for_client,
@@ -268,7 +269,7 @@ async def msg_client_phone_comment(
         await state.clear()
         return
 
-    raw = (message.text or "").strip()
+    raw = sanitize_text(message.text, max_len=300, multiline=True)
     phone = ""
     comment = ""
     if raw not in ("-", ""):
@@ -277,6 +278,15 @@ async def msg_client_phone_comment(
         if len(digits) >= 7:
             phone = raw[:30]
         else:
+            mod = check_text(raw, field_label="Комментарий к записи", allow_links=False)
+            if not mod.allowed:
+                await repo.log_moderation_event(
+                    message.from_user.id, master_id=master.id,
+                    source="bot_booking_comment", field_name="Комментарий к записи",
+                    category=mod.category, snippet=mod.matched,
+                )
+                await message.answer(f"⚠️ {esc(mod.reason)}. Отправьте другой комментарий или <code>-</code>:")
+                return
             comment = raw[:300]
 
     client, _ = await repo.get_or_create_client_by_tg(

@@ -292,6 +292,54 @@ def create_analytics_app(
             return web.json_response({"error": "Срок Pro должен быть от 1 до 3650 дней"}, status=400)
         return await _proxy_upstream("POST", f"/api/admin/masters/{master_id}/grant-pro", json_body={"days": days})
 
+    async def api_ban_master(request: web.Request) -> web.Response:
+        if not _is_authenticated(request):
+            return web.json_response({"error": "Требуется авторизация"}, status=401)
+        try:
+            master_id = int(request.match_info["id"])
+        except ValueError:
+            return web.json_response({"error": "Некорректный ID мастера"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Некорректный JSON"}, status=400)
+        return await _proxy_upstream(
+            "POST",
+            f"/api/admin/masters/{master_id}/ban",
+            json_body={"banned": bool(body.get("banned", True)), "reason": str(body.get("reason") or "")[:240]},
+        )
+
+    async def api_resolve_report(request: web.Request) -> web.Response:
+        if not _is_authenticated(request):
+            return web.json_response({"error": "Требуется авторизация"}, status=401)
+        try:
+            report_id = int(request.match_info["id"])
+        except ValueError:
+            return web.json_response({"error": "Некорректный ID жалобы"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Некорректный JSON"}, status=400)
+        return await _proxy_upstream(
+            "POST",
+            f"/api/admin/reports/{report_id}/resolve",
+            json_body={
+                "status": str(body.get("status") or "resolved"),
+                "ban_master": bool(body.get("ban_master")),
+                "delete_review": bool(body.get("delete_review")),
+                "ban_reason": str(body.get("ban_reason") or "")[:240],
+            },
+        )
+
+    async def api_delete_review(request: web.Request) -> web.Response:
+        if not _is_authenticated(request):
+            return web.json_response({"error": "Требуется авторизация"}, status=401)
+        try:
+            review_id = int(request.match_info["id"])
+        except ValueError:
+            return web.json_response({"error": "Некорректный ID отзыва"}, status=400)
+        return await _proxy_upstream("DELETE", f"/api/admin/reviews/{review_id}")
+
     # Routes
     app.router.add_get("/health", health)
     app.router.add_get("/favicon.ico", favicon)
@@ -301,6 +349,9 @@ def create_analytics_app(
     app.router.add_post("/api/auth/logout", api_auth_logout)
     app.router.add_get("/api/analytics", api_analytics)
     app.router.add_post("/api/masters/{id}/grant-pro", api_grant_pro)
+    app.router.add_post("/api/masters/{id}/ban", api_ban_master)
+    app.router.add_post("/api/reports/{id}/resolve", api_resolve_report)
+    app.router.add_delete("/api/reviews/{id}", api_delete_review)
     app.router.add_static("/static", STATIC_DIR, show_index=False)
     return app
 

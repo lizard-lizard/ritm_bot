@@ -15,6 +15,7 @@ from bot.services.qr_service import parse_booking_start_param
 from bot.keyboards.callbacks import NavCB
 from bot.keyboards.common_kb import cancel_fsm_kb, onboarding_niche_kb, welcome_kb
 from bot.services.freemium import PlanGuard
+from bot.services.moderation import check_text, sanitize_text
 from bot.services.notifications import esc, safe_edit_text
 from bot.states.forms import OnboardingFSM
 
@@ -39,7 +40,7 @@ async def cmd_start(
     if args.startswith("m_"):
         slug, service_id = parse_booking_start_param(args)
         master = await repo.get_master_by_slug(slug) if slug else None
-        if master is None:
+        if master is None or master.is_banned or master.is_archived:
             await message.answer(
                 "😔 Мастер по этой ссылке не найден.\n"
                 "Проверьте ссылку или попросите мастера отправить её ещё раз."
@@ -189,10 +190,29 @@ async def cb_onboard_niche(callback: CallbackQuery, callback_data: NavCB, state:
 
 
 @router.message(OnboardingFSM.display_name)
-async def msg_onboard_name(message: Message, state: FSMContext) -> None:
-    name = (message.text or "").strip()
+async def msg_onboard_name(message: Message, state: FSMContext, repo: CRMRepository) -> None:
+    assert message.from_user is not None
+    existing = await repo.get_master_by_tg_id(message.from_user.id, include_archived=True)
+    if existing is not None and existing.is_banned:
+        await state.clear()
+        await message.answer(
+            f"⛔ Ваш профиль специалиста ограничен модерацией: {esc(existing.ban_reason or 'нарушение правил')}"
+        )
+        return
+    name = sanitize_text(message.text, max_len=60)
     if len(name) < 2 or len(name) > 60:
         await message.answer("Введите имя длиной от 2 до 60 символов:")
+        return
+    mod = check_text(name, field_label="Имя мастера", allow_links=False)
+    if not mod.allowed:
+        await repo.log_moderation_event(
+            message.from_user.id,
+            source="bot_onboard",
+            field_name="Имя мастера",
+            category=mod.category,
+            snippet=mod.matched,
+        )
+        await message.answer(f"⚠️ {esc(mod.reason)}. Попробуйте ещё раз:")
         return
     data = await state.get_data()
     preset = NICHE_PRESETS.get(data.get("niche", "other"), NICHE_PRESETS["other"])
@@ -214,11 +234,23 @@ async def msg_onboard_title(
     settings: Settings,
 ) -> None:
     assert message.from_user is not None
-    raw_title = (message.text or "").strip()
+    raw_title = sanitize_text(message.text, max_len=80)
     data = await state.get_data()
     niche = data.get("niche", "other")
     preset = NICHE_PRESETS.get(niche, NICHE_PRESETS["other"])
-    title = preset.default_title if raw_title in ("-", "") else raw_title[:80]
+    title = preset.default_title if raw_title in ("-", "") else raw_title
+    if raw_title not in ("-", ""):
+        mod = check_text(title, field_label="Специализация", allow_links=False)
+        if not mod.allowed:
+            await repo.log_moderation_event(
+                message.from_user.id,
+                source="bot_onboard",
+                field_name="Специализация",
+                category=mod.category,
+                snippet=mod.matched,
+            )
+            await message.answer(f"⚠️ {esc(mod.reason)}. Введите другую специализацию:")
+            return
 
     master = await repo.create_master(
         tg_user_id=message.from_user.id,

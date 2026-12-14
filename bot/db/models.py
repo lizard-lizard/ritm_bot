@@ -30,6 +30,9 @@ class Master:
     is_accepting_bookings: bool = True
     is_archived: bool = False
     archived_at: str | None = None
+    is_banned: bool = False
+    ban_reason: str = ""
+    banned_at: str | None = None
 
 
 @dataclass(slots=True)

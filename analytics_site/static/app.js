@@ -45,6 +45,7 @@
     loading: false,
     grantMaster: null,
     grantDays: 30,
+    banMaster: null,
     search: "",
     filterPlan: "all",
     filterNiche: "all",
@@ -155,6 +156,8 @@
     if (searchSlot) searchSlot.innerHTML = SVG_ICONS.search;
     const closeBtn = document.getElementById("grant-modal-close");
     if (closeBtn) closeBtn.innerHTML = SVG_ICONS.close;
+    const banCloseBtn = document.getElementById("ban-modal-close");
+    if (banCloseBtn) banCloseBtn.innerHTML = SVG_ICONS.close;
   }
 
   function setActiveView(viewName) {
@@ -281,6 +284,7 @@
     renderFunnel(data.funnel || []);
     renderNiches(data.niche_breakdown || []);
     renderMastersTable();
+    renderModeration(data.moderation || {});
     renderRecentAppointments(data.recent_appointments || []);
     renderRecentPayments(data.recent_payments || []);
   }
@@ -504,9 +508,10 @@
     const q = state.search.trim().toLowerCase();
     const allMasters = state.data.masters || [];
     const filtered = allMasters.filter((m) => {
-      if (state.filterPlan === "pro" && (!m.is_pro || m.is_archived)) return false;
-      if (state.filterPlan === "free" && (m.is_pro || m.is_archived)) return false;
+      if (state.filterPlan === "pro" && (!m.is_pro || m.is_archived || m.is_banned)) return false;
+      if (state.filterPlan === "free" && (m.is_pro || m.is_archived || m.is_banned)) return false;
       if (state.filterPlan === "archived" && !m.is_archived) return false;
+      if (state.filterPlan === "banned" && !m.is_banned) return false;
       if (state.filterNiche !== "all" && m.niche !== state.filterNiche) return false;
       if (q) {
         const haystack = `${m.display_name} ${m.business_title} ${m.slug} ${m.tg_user_id}`.toLowerCase();
@@ -530,7 +535,9 @@
       .map((m) => {
         const nicheName = NICHE_NAMES[m.niche] || "Другие";
         let planHtml = "";
-        if (m.is_archived) {
+        if (m.is_banned) {
+          planHtml = `<span class="badge badge-archived" title="${esc(m.ban_reason || "")}">Заблокирован</span>`;
+        } else if (m.is_archived) {
           planHtml = `<span class="badge badge-archived">В архиве</span>`;
         } else if (m.is_pro) {
           planHtml = `<span class="badge badge-pro">Pro</span><span class="plan-until">до ${esc(fmtShortDate(m.pro_until))}</span>`;
@@ -566,13 +573,22 @@
             </td>
             <td class="num">${ratingHtml}</td>
             <td class="right">
-              <button
-                type="button"
-                class="btn btn-sm"
-                data-grant-master-id="${esc(m.id)}"
-              >
-                + Pro
-              </button>
+              <div class="row-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-grant-master-id="${esc(m.id)}"
+                >
+                  + Pro
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm ${m.is_banned ? "" : "btn-danger-outline"}"
+                  data-ban-master-id="${esc(m.id)}"
+                >
+                  ${m.is_banned ? "Разбан" : "Бан"}
+                </button>
+              </div>
             </td>
           </tr>`;
       })
@@ -585,6 +601,205 @@
         if (master) openGrantModal(master);
       });
     });
+
+    tbody.querySelectorAll("[data-ban-master-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const masterId = Number(btn.getAttribute("data-ban-master-id"));
+        const master = allMasters.find((item) => item.id === masterId);
+        if (!master) return;
+        if (master.is_banned) {
+          try {
+            await apiJson(`/api/masters/${master.id}/ban`, {
+              method: "POST",
+              body: JSON.stringify({ banned: false, reason: "" }),
+            });
+            showToast(`Блокировка снята с ${master.display_name}`);
+            await loadAnalytics();
+          } catch (err) {
+            showToast(err.message || "Не удалось разблокировать мастера");
+          }
+        } else {
+          openBanModal(master);
+        }
+      });
+    });
+  }
+
+  function renderModeration(mod) {
+    const reportsEl = document.getElementById("open-reports-list");
+    const reportsPill = document.getElementById("open-reports-pill");
+    const eventsEl = document.getElementById("mod-events-list");
+    const eventsPill = document.getElementById("mod-events-pill");
+
+    const openReports = mod.open_reports || [];
+    const recentEvents = mod.recent_events || [];
+
+    if (reportsPill) {
+      reportsPill.textContent = fmtNum(openReports.length);
+      reportsPill.className = `badge ${openReports.length > 0 ? "badge-archived" : "badge-free"}`;
+    }
+    if (eventsPill) {
+      eventsPill.textContent = fmtNum(mod.blocked_events_period ?? recentEvents.length);
+      eventsPill.className = "badge badge-free";
+    }
+
+    const reasonNames = {
+      profanity: "Мат / оскорбления",
+      spam: "Спам / реклама",
+      fraud: "Мошенничество",
+      adult: "Контент 18+",
+      other: "Другое",
+    };
+
+    if (reportsEl) {
+      if (!openReports.length) {
+        reportsEl.innerHTML = `<div class="empty-state">Открытых жалоб нет.</div>`;
+      } else {
+        reportsEl.innerHTML = openReports
+          .map((rp) => {
+            const targetTxt =
+              rp.target_type === "review"
+                ? `Отзыв #${rp.target_id} (${rp.master_name})`
+                : `Профиль ${rp.master_name} (/${rp.master_slug})`;
+            const snippet = rp.target_type === "review" ? rp.review_comment : rp.details;
+            return `
+              <div class="mod-item">
+                <div class="mod-top">
+                  <strong style="font-size:13px;">${esc(targetTxt)}</strong>
+                  <span class="badge badge-archived">${esc(reasonNames[rp.reason] || rp.reason)}</span>
+                </div>
+                <div class="feed-sub">От ID ${esc(rp.reporter_tg_user_id)} · ${esc(fmtDateTime(rp.created_at))}</div>
+                ${snippet ? `<div class="mod-snippet">${esc(snippet)}</div>` : ""}
+                <div class="mod-actions">
+                  <button type="button" class="btn btn-sm" data-rp-dismiss="${esc(rp.id)}">Отклонить</button>
+                  ${
+                    rp.target_type === "review"
+                      ? `<button type="button" class="btn btn-sm btn-danger-outline" data-rp-del-review="${esc(rp.id)}">Удалить отзыв</button>`
+                      : ""
+                  }
+                  ${
+                    rp.master_id
+                      ? `<button type="button" class="btn btn-sm btn-danger-outline" data-rp-ban-master="${esc(rp.id)}" data-rp-reason="${esc(reasonNames[rp.reason] || rp.reason)}">Заблокировать мастера</button>`
+                      : ""
+                  }
+                </div>
+              </div>`;
+          })
+          .join("");
+
+        reportsEl.querySelectorAll("[data-rp-dismiss]").forEach((btn) => {
+          btn.addEventListener("click", () =>
+            resolveReportAction(Number(btn.getAttribute("data-rp-dismiss")), { status: "dismissed" })
+          );
+        });
+        reportsEl.querySelectorAll("[data-rp-del-review]").forEach((btn) => {
+          btn.addEventListener("click", () =>
+            resolveReportAction(Number(btn.getAttribute("data-rp-del-review")), {
+              status: "resolved",
+              delete_review: true,
+            })
+          );
+        });
+        reportsEl.querySelectorAll("[data-rp-ban-master]").forEach((btn) => {
+          btn.addEventListener("click", () =>
+            resolveReportAction(Number(btn.getAttribute("data-rp-ban-master")), {
+              status: "resolved",
+              ban_master: true,
+              ban_reason: `По жалобе: ${btn.getAttribute("data-rp-reason") || "нарушение правил"}`,
+            })
+          );
+        });
+      }
+    }
+
+    const catLabels = {
+      profanity: "Мат / оскорбления",
+      adult_illegal: "18+ / нелегально",
+      spam_links: "Спам / ссылки",
+      spam_flood: "Флуд / КАПС",
+      reserved_slug: "Запрещённый адрес",
+      admin_ban: "Бан администратора",
+      admin_unban: "Разбан",
+      review_deleted: "Удалён отзыв",
+      report_resolved: "Жалоба закрыта",
+      report_dismissed: "Жалоба отклонена",
+    };
+
+    if (eventsEl) {
+      if (!recentEvents.length) {
+        eventsEl.innerHTML = `<div class="empty-state">Событий модерации пока нет.</div>`;
+      } else {
+        eventsEl.innerHTML = recentEvents
+          .map((ev) => {
+            const catLabel = catLabels[ev.category] || ev.category;
+            const actor = ev.master_name ? `${ev.master_name} (ID ${ev.tg_user_id})` : `ID ${ev.tg_user_id}`;
+            return `
+              <div class="mod-item">
+                <div class="mod-top">
+                  <strong style="font-size:12.5px;">${esc(actor)}</strong>
+                  <span class="badge ${ev.action === "blocked" || ev.action === "banned" ? "badge-archived" : "badge-free"}">${esc(catLabel)}</span>
+                </div>
+                <div class="feed-sub">${esc(ev.source)}${ev.field_name ? ` · ${esc(ev.field_name)}` : ""} · ${esc(fmtDateTime(ev.created_at))}</div>
+                ${ev.snippet ? `<div class="mod-snippet">${esc(ev.snippet)}</div>` : ""}
+              </div>`;
+          })
+          .join("");
+      }
+    }
+  }
+
+  async function resolveReportAction(reportId, payload) {
+    try {
+      await apiJson(`/api/reports/${reportId}/resolve`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast(payload.status === "dismissed" ? "Жалоба отклонена" : "Меры по жалобе применены");
+      await loadAnalytics();
+    } catch (err) {
+      showToast(err.message || "Не удалось обработать жалобу");
+    }
+  }
+
+  // Ban Modal
+  function openBanModal(master) {
+    state.banMaster = master;
+    const modal = document.getElementById("ban-modal");
+    const sub = document.getElementById("ban-modal-subtitle");
+    const input = document.getElementById("ban-reason-input");
+    if (sub) sub.textContent = `${master.display_name} (/${master.slug})`;
+    if (input) input.value = "";
+    if (modal) modal.classList.remove("hidden");
+  }
+
+  function closeBanModal() {
+    state.banMaster = null;
+    const modal = document.getElementById("ban-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  async function confirmBanMaster() {
+    if (!state.banMaster) return;
+    const btn = document.getElementById("ban-confirm-btn");
+    const input = document.getElementById("ban-reason-input");
+    const target = state.banMaster;
+    const reason = (input?.value || "").trim() || "Нарушение правил платформы";
+    btn.disabled = true;
+    btn.textContent = "Блокируем…";
+    try {
+      await apiJson(`/api/masters/${target.id}/ban`, {
+        method: "POST",
+        body: JSON.stringify({ banned: true, reason }),
+      });
+      closeBanModal();
+      showToast(`Мастер ${target.display_name} заблокирован`);
+      await loadAnalytics();
+    } catch (err) {
+      showToast(err.message || "Не удалось заблокировать мастера");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Заблокировать";
+    }
   }
 
   function renderRecentAppointments(items) {
@@ -789,6 +1004,19 @@
     if (modalBackdrop) {
       modalBackdrop.addEventListener("click", (ev) => {
         if (ev.target === modalBackdrop) closeGrantModal();
+      });
+    }
+
+    const banClose = document.getElementById("ban-modal-close");
+    if (banClose) banClose.addEventListener("click", closeBanModal);
+    const banCancel = document.getElementById("ban-cancel-btn");
+    if (banCancel) banCancel.addEventListener("click", closeBanModal);
+    const banConfirm = document.getElementById("ban-confirm-btn");
+    if (banConfirm) banConfirm.addEventListener("click", confirmBanMaster);
+    const banBackdrop = document.getElementById("ban-modal");
+    if (banBackdrop) {
+      banBackdrop.addEventListener("click", (ev) => {
+        if (ev.target === banBackdrop) closeBanModal();
       });
     }
   }

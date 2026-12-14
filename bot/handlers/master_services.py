@@ -12,6 +12,7 @@ from bot.keyboards.callbacks import ServiceCB
 from bot.keyboards.common_kb import cancel_fsm_kb
 from bot.keyboards.master_kb import service_detail_kb, services_list_kb
 from bot.services.freemium import PlanGuard, is_pro
+from bot.services.moderation import check_text, sanitize_text
 from bot.services.notifications import esc, safe_edit_text
 from bot.states.forms import ServiceFormFSM
 
@@ -115,10 +116,24 @@ async def cb_service_add(
 
 
 @router.message(ServiceFormFSM.add_name)
-async def msg_service_add_name(message: Message, state: FSMContext) -> None:
-    name = (message.text or "").strip()
+async def msg_service_add_name(message: Message, state: FSMContext, repo: CRMRepository) -> None:
+    assert message.from_user is not None
+    name = sanitize_text(message.text, max_len=80)
     if len(name) < 2 or len(name) > 80:
         await message.answer("Название должно быть от 2 до 80 символов:")
+        return
+    master = await repo.get_master_by_tg_id(message.from_user.id)
+    if master and master.is_banned:
+        await state.clear()
+        await message.answer("⛔ Ваш профиль специалиста ограничен модерацией.")
+        return
+    mod = check_text(name, field_label="Название услуги", allow_links=False)
+    if not mod.allowed:
+        await repo.log_moderation_event(
+            message.from_user.id, master_id=master.id if master else None,
+            source="bot_service", field_name="Название услуги", category=mod.category, snippet=mod.matched,
+        )
+        await message.answer(f"⚠️ {esc(mod.reason)}. Введите другое название:")
         return
     await state.update_data(name=name)
     await state.set_state(ServiceFormFSM.add_duration)
@@ -240,13 +255,25 @@ async def cb_service_edit_start(callback: CallbackQuery, callback_data: ServiceC
 @router.message(ServiceFormFSM.edit_name)
 async def msg_service_edit_name(message: Message, state: FSMContext, repo: CRMRepository) -> None:
     assert message.from_user is not None
-    val = (message.text or "").strip()
+    val = sanitize_text(message.text, max_len=80)
     if len(val) < 2 or len(val) > 80:
         await message.answer("Название должно быть от 2 до 80 символов:")
         return
     master = await repo.get_master_by_tg_id(message.from_user.id)
     data = await state.get_data()
     if master:
+        if master.is_banned:
+            await state.clear()
+            await message.answer("⛔ Ваш профиль специалиста ограничен модерацией.")
+            return
+        mod = check_text(val, field_label="Название услуги", allow_links=False)
+        if not mod.allowed:
+            await repo.log_moderation_event(
+                message.from_user.id, master_id=master.id,
+                source="bot_service", field_name="Название услуги", category=mod.category, snippet=mod.matched,
+            )
+            await message.answer(f"⚠️ {esc(mod.reason)}. Введите другое название:")
+            return
         svc = await repo.update_service(data["edit_service_id"], master.id, name=val)
         await state.clear()
         if svc:

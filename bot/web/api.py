@@ -26,7 +26,14 @@ from bot.services.analytics import (
     get_pro_stats,
 )
 from bot.services.freemium import PlanGuard, is_pro, pro_until_str
+from bot.services.moderation import (
+    REPORT_REASONS,
+    check_fields,
+    check_slug_moderation,
+    sanitize_text,
+)
 from bot.services.notifications import esc, format_local_dt, safe_send_message
+from bot.services.rate_limit import SlidingWindowLimiter
 from bot.services.qr_service import (
     build_booking_links,
     build_share_templates,
@@ -80,6 +87,8 @@ def _serialize_master(m: Master) -> dict[str, Any]:
         "is_accepting_bookings": m.is_accepting_bookings,
         "is_archived": m.is_archived,
         "archived_at": m.archived_at,
+        "is_banned": m.is_banned,
+        "ban_reason": m.ban_reason,
     }
 
 
@@ -169,6 +178,50 @@ def create_web_app(
 
     app = web.Application(middlewares=[error_middleware, perf_middleware])
     bot_username_cache: dict[str, str] = {"username": ""}
+    limiter = SlidingWindowLimiter()
+
+    def _check_rate(action: str, actor_id: int, limit: int, window_sec: int) -> web.Response | None:
+        allowed, retry_after = limiter.check_and_hit(action, actor_id, limit=limit, window_sec=window_sec)
+        if allowed:
+            return None
+        resp = _json_error(
+            f"Слишком много запросов. Повторите через {retry_after} сек.",
+            status=429,
+            code="RATE_LIMITED",
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    def _check_not_banned(master: Master) -> web.Response | None:
+        if not master.is_banned:
+            return None
+        suffix = f": {master.ban_reason}" if master.ban_reason else ""
+        return _json_error(
+            f"Ваш кабинет специалиста ограничен модерацией{suffix}",
+            status=403,
+            code="ACCOUNT_BANNED",
+        )
+
+    async def _moderate_or_error(
+        user_id: int,
+        *,
+        master_id: int | None,
+        source: str,
+        fields: list[tuple[str, str | None, bool]],
+    ) -> web.Response | None:
+        mod = check_fields(fields)
+        if mod.allowed:
+            return None
+        await repo.log_moderation_event(
+            user_id,
+            master_id=master_id,
+            source=source,
+            field_name=mod.field,
+            category=mod.category,
+            snippet=mod.matched,
+            action="blocked",
+        )
+        return _json_error(mod.reason, status=400, code="CONTENT_MODERATED")
 
     async def _get_bot_username() -> str:
         if bot is None:
@@ -284,16 +337,35 @@ def create_web_app(
 
     async def api_onboard(request: web.Request) -> web.Response:
         user = resolve_request_user(request, settings)
+        existing_any = await repo.get_master_by_tg_id(user.tg_user_id, include_archived=True)
+        if existing_any is not None and existing_any.is_banned:
+            ban_err = _check_not_banned(existing_any)
+            assert ban_err is not None
+            return ban_err
+
         body = await _parse_json(request)
         niche = str(body.get("niche") or "other")
         if niche not in NICHE_PRESETS:
             niche = "other"
-        display_name = str(body.get("display_name") or user.full_name).strip()[:60]
+        display_name = sanitize_text(str(body.get("display_name") or user.full_name), max_len=60)
         if len(display_name) < 2:
             return _json_error("Имя должно содержать минимум 2 символа")
-        business_title = str(body.get("business_title") or "").strip()[:80]
-        bio = str(body.get("bio") or "").strip()[:400]
+        business_title = sanitize_text(str(body.get("business_title") or ""), max_len=80)
+        bio = sanitize_text(str(body.get("bio") or ""), max_len=400, multiline=True)
         tz_name = str(body.get("timezone") or "Europe/Moscow").strip()
+
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=None,
+            source="onboard",
+            fields=[
+                ("Имя мастера", display_name, False),
+                ("Специализация", business_title, False),
+                ("Описание", bio, True),
+            ],
+        )
+        if mod_err is not None:
+            return mod_err
 
         master = await repo.create_master(
             tg_user_id=user.tg_user_id,
@@ -440,9 +512,27 @@ def create_web_app(
         return web.Response(text=svg_text, content_type="image/svg+xml", charset="utf-8", headers=headers)
 
     async def api_master_slug_patch(request: web.Request) -> web.Response:
-        _, master = await _require_master(request)
+        user, master = await _require_master(request)
+        ban_err = _check_not_banned(master)
+        if ban_err is not None:
+            return ban_err
+        rate_err = _check_rate("profile_edit", user.tg_user_id, 30, 300)
+        if rate_err is not None:
+            return rate_err
         body = await _parse_json(request)
         raw_slug = str(body.get("slug") or "")
+        slug_mod = check_slug_moderation(raw_slug)
+        if not slug_mod.allowed:
+            await repo.log_moderation_event(
+                user.tg_user_id,
+                master_id=master.id,
+                source="slug",
+                field_name="slug",
+                category=slug_mod.category,
+                snippet=slug_mod.matched,
+                action="blocked",
+            )
+            return _json_error(slug_mod.reason, status=400, code="CONTENT_MODERATED")
         ok, err_msg, updated = await repo.update_master_slug(master.id, raw_slug)
         if not ok or updated is None:
             code = "SLUG_TAKEN" if "занят" in err_msg else "INVALID_SLUG"
@@ -526,7 +616,13 @@ def create_web_app(
         return web.json_response({"sent": True, "message": "QR-визитка отправлена в чат бота"})
 
     async def api_master_profile_patch(request: web.Request) -> web.Response:
-        _, master = await _require_master(request)
+        user, master = await _require_master(request)
+        ban_err = _check_not_banned(master)
+        if ban_err is not None:
+            return ban_err
+        rate_err = _check_rate("profile_edit", user.tg_user_id, 30, 300)
+        if rate_err is not None:
+            return rate_err
         body = await _parse_json(request)
 
         display_name = body.get("display_name")
@@ -534,11 +630,30 @@ def create_web_app(
         bio = body.get("bio")
         tz_name = body.get("timezone")
         if any(v is not None for v in (display_name, business_title, bio, tz_name)):
+            clean_name = sanitize_text(str(display_name), max_len=60) if display_name is not None else None
+            clean_title = sanitize_text(str(business_title), max_len=80) if business_title is not None else None
+            clean_bio = sanitize_text(str(bio), max_len=400, multiline=True) if bio is not None else None
+            if clean_name is not None and len(clean_name) < 2:
+                return _json_error("Имя должно содержать минимум 2 символа")
+            if clean_title is not None and len(clean_title) < 2:
+                return _json_error("Специализация должна содержать минимум 2 символа")
+            mod_err = await _moderate_or_error(
+                user.tg_user_id,
+                master_id=master.id,
+                source="profile",
+                fields=[
+                    ("Имя мастера", clean_name, False),
+                    ("Специализация", clean_title, False),
+                    ("Описание", clean_bio, True),
+                ],
+            )
+            if mod_err is not None:
+                return mod_err
             master = await repo.update_master_profile(
                 master.id,
-                display_name=str(display_name)[:60] if display_name is not None else None,
-                business_title=str(business_title)[:80] if business_title is not None else None,
-                bio=str(bio)[:400] if bio is not None else None,
+                display_name=clean_name,
+                business_title=clean_title,
+                bio=clean_bio,
                 timezone_name=str(tz_name) if tz_name is not None else None,
             ) or master
 
@@ -580,7 +695,10 @@ def create_web_app(
         return web.json_response({"master": _serialize_master(master)})
 
     async def api_master_change_niche(request: web.Request) -> web.Response:
-        _, master = await _require_master(request)
+        user, master = await _require_master(request)
+        ban_err = _check_not_banned(master)
+        if ban_err is not None:
+            return ban_err
         body = await _parse_json(request)
         niche = str(body.get("niche") or "").strip()
         if niche not in NICHE_PRESETS:
@@ -589,12 +707,20 @@ def create_web_app(
         raw_title = body.get("business_title")
         business_title: str | None = None
         if raw_title is not None:
-            business_title = str(raw_title).strip()[:80]
+            business_title = sanitize_text(str(raw_title), max_len=80)
             if len(business_title) < 2:
                 return _json_error("Специализация должна содержать минимум 2 символа")
 
         raw_bio = body.get("bio")
-        bio: str | None = str(raw_bio).strip()[:400] if raw_bio is not None else None
+        bio: str | None = sanitize_text(str(raw_bio), max_len=400, multiline=True) if raw_bio is not None else None
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=master.id,
+            source="change_niche",
+            fields=[("Специализация", business_title, False), ("Описание", bio, True)],
+        )
+        if mod_err is not None:
+            return mod_err
         replace_services = bool(body.get("replace_services"))
 
         updated = await repo.change_master_niche(
@@ -643,6 +769,11 @@ def create_web_app(
 
     async def api_master_restore(request: web.Request) -> web.Response:
         user = resolve_request_user(request, settings)
+        existing_any = await repo.get_master_by_tg_id(user.tg_user_id, include_archived=True)
+        if existing_any is not None and existing_any.is_banned:
+            ban_err = _check_not_banned(existing_any)
+            assert ban_err is not None
+            return ban_err
         body = await _parse_json(request)
         niche = str(body.get("niche") or "").strip() or None
         if niche is not None and niche not in NICHE_PRESETS:
@@ -651,12 +782,20 @@ def create_web_app(
         raw_title = body.get("business_title")
         business_title: str | None = None
         if raw_title is not None:
-            business_title = str(raw_title).strip()[:80]
+            business_title = sanitize_text(str(raw_title), max_len=80)
             if len(business_title) < 2:
                 return _json_error("Специализация должна содержать минимум 2 символа")
 
         raw_bio = body.get("bio")
-        bio: str | None = str(raw_bio).strip()[:400] if raw_bio is not None else None
+        bio: str | None = sanitize_text(str(raw_bio), max_len=400, multiline=True) if raw_bio is not None else None
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=existing_any.id if existing_any else None,
+            source="restore",
+            fields=[("Специализация", business_title, False), ("Описание", bio, True)],
+        )
+        if mod_err is not None:
+            return mod_err
         replace_services = bool(body.get("replace_services"))
 
         restored = await repo.restore_master(
@@ -680,15 +819,30 @@ def create_web_app(
         return web.json_response({"services": [asdict(s) for s in services]})
 
     async def api_services_create(request: web.Request) -> web.Response:
-        _, master = await _require_master(request)
+        user, master = await _require_master(request)
+        ban_err = _check_not_banned(master)
+        if ban_err is not None:
+            return ban_err
+        rate_err = _check_rate("profile_edit", user.tg_user_id, 30, 300)
+        if rate_err is not None:
+            return rate_err
         gate = await plan_guard.can_add_service(master)
         if not gate.allowed:
             return _json_error(gate.reason, status=402, code="LIMIT_REACHED")
 
         body = await _parse_json(request)
-        name = str(body.get("name") or "").strip()
+        name = sanitize_text(str(body.get("name") or ""), max_len=80)
         if len(name) < 2 or len(name) > 80:
             return _json_error("Название услуги должно быть от 2 до 80 символов")
+        desc = sanitize_text(str(body.get("description") or ""), max_len=300, multiline=True)
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=master.id,
+            source="service_create",
+            fields=[("Название услуги", name, False), ("Описание услуги", desc, False)],
+        )
+        if mod_err is not None:
+            return mod_err
         try:
             duration_min = int(body.get("duration_min", 60))
             price = int(body.get("price", 0))
@@ -702,12 +856,18 @@ def create_web_app(
             name=name,
             duration_min=duration_min,
             price=price,
-            description=str(body.get("description") or "")[:300],
+            description=desc,
         )
         return web.json_response({"service": asdict(svc)}, status=201)
 
     async def api_services_patch(request: web.Request) -> web.Response:
-        _, master = await _require_master(request)
+        user, master = await _require_master(request)
+        ban_err = _check_not_banned(master)
+        if ban_err is not None:
+            return ban_err
+        rate_err = _check_rate("profile_edit", user.tg_user_id, 30, 300)
+        if rate_err is not None:
+            return rate_err
         svc_id = int(request.match_info["id"])
         svc = await repo.get_service(svc_id, master.id)
         if svc is None:
@@ -721,7 +881,7 @@ def create_web_app(
                     return _json_error(gate.reason, status=402, code="LIMIT_REACHED")
             svc = await repo.toggle_service(svc.id, master.id) or svc
 
-        name = str(body["name"]).strip() if "name" in body else None
+        name = sanitize_text(str(body["name"]), max_len=80) if "name" in body else None
         if name is not None and (len(name) < 2 or len(name) > 80):
             return _json_error("Название услуги должно быть от 2 до 80 символов")
         try:
@@ -733,7 +893,15 @@ def create_web_app(
             return _json_error("Длительность должна быть от 10 до 600 минут")
         if price is not None and price < 0:
             return _json_error("Цена не может быть отрицательной")
-        desc = str(body["description"])[:300] if "description" in body else None
+        desc = sanitize_text(str(body["description"]), max_len=300, multiline=True) if "description" in body else None
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=master.id,
+            source="service_edit",
+            fields=[("Название услуги", name, False), ("Описание услуги", desc, False)],
+        )
+        if mod_err is not None:
+            return mod_err
         if any(v is not None for v in (name, duration, price, desc)):
             svc = await repo.update_service(
                 svc.id,
@@ -797,7 +965,10 @@ def create_web_app(
         return web.json_response({"day": asdict(wh)})
 
     async def api_blocks_create(request: web.Request) -> web.Response:
-        _, master = await _require_master(request)
+        user, master = await _require_master(request)
+        ban_err = _check_not_banned(master)
+        if ban_err is not None:
+            return ban_err
         body = await _parse_json(request)
         block_date = str(body.get("block_date") or "").strip()
         try:
@@ -809,12 +980,21 @@ def create_web_app(
         if start_time or end_time:
             if not (start_time and end_time and _TIME_RE.match(str(start_time)) and _TIME_RE.match(str(end_time)) and str(start_time) < str(end_time)):
                 return _json_error("Неверный интервал времени блокировки")
+        reason = sanitize_text(str(body.get("reason") or ""), max_len=100)
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=master.id,
+            source="block_reason",
+            fields=[("Причина блокировки", reason, False)],
+        )
+        if mod_err is not None:
+            return mod_err
         blk = await repo.add_blocked_slot(
             master.id,
             block_date=block_date,
             start_time=str(start_time) if start_time else None,
             end_time=str(end_time) if end_time else None,
-            reason=str(body.get("reason") or "")[:100],
+            reason=reason,
         )
         return web.json_response({"block": asdict(blk)}, status=201)
 
@@ -1374,16 +1554,30 @@ def create_web_app(
         return web.json_response({"segment": seg, "count": len(recipients)})
 
     async def api_master_broadcast(request: web.Request) -> web.Response:
-        _, master = await _require_master(request)
+        user, master = await _require_master(request)
+        ban_err = _check_not_banned(master)
+        if ban_err is not None:
+            return ban_err
+        rate_err = _check_rate("broadcast", user.tg_user_id, 5, 3600)
+        if rate_err is not None:
+            return rate_err
         if not plan_guard.can_broadcast(master):
             return _json_error("Массовые рассылки доступны только в Pro", status=402, code="LIMIT_REACHED")
         body = await _parse_json(request)
         seg = str(body.get("segment") or "all")
         if seg not in ("all", "vip", "sleeping"):
             seg = "all"
-        text = str(body.get("text") or "").strip()
+        text = sanitize_text(str(body.get("text") or ""), max_len=1500, multiline=True)
         if len(text) < 3 or len(text) > 1500:
             return _json_error("Текст рассылки должен быть от 3 до 1500 символов")
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=master.id,
+            source="broadcast",
+            fields=[("Текст рассылки", text, True)],
+        )
+        if mod_err is not None:
+            return mod_err
 
         items = await repo.list_clients(master.id, filter_mode=seg)
         recipients = [i.client for i in items if i.client.tg_user_id is not None]
@@ -1487,7 +1681,7 @@ def create_web_app(
         resolve_request_user(request, settings)
         slug = request.match_info["slug"]
         master = await repo.get_master_by_slug(slug)
-        if master is None or master.is_archived:
+        if master is None or master.is_archived or master.is_banned:
             return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
         services = await repo.list_services(master.id, active_only=True)
         rating_avg, reviews_count = await repo.get_master_rating_summary(master.id)
@@ -1514,7 +1708,7 @@ def create_web_app(
         resolve_request_user(request, settings)
         slug = request.match_info["slug"]
         master = await repo.get_master_by_slug(slug)
-        if master is None or master.is_archived:
+        if master is None or master.is_archived or master.is_banned:
             return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
         rating_avg, reviews_count = await repo.get_master_rating_summary(master.id)
         reviews = await repo.list_master_reviews(master.id, limit=25)
@@ -1530,7 +1724,7 @@ def create_web_app(
         resolve_request_user(request, settings)
         slug = request.match_info["slug"]
         master = await repo.get_master_by_slug(slug)
-        if master is None or master.is_archived:
+        if master is None or master.is_archived or master.is_banned:
             return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
         if not master.is_accepting_bookings:
             return web.json_response({"dates": []})
@@ -1569,7 +1763,7 @@ def create_web_app(
         resolve_request_user(request, settings)
         slug = request.match_info["slug"]
         master = await repo.get_master_by_slug(slug)
-        if master is None or master.is_archived:
+        if master is None or master.is_archived or master.is_banned:
             return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
         if not master.is_accepting_bookings:
             return web.json_response({"slots": []})
@@ -1609,9 +1803,12 @@ def create_web_app(
 
     async def api_public_book(request: web.Request) -> web.Response:
         user = resolve_request_user(request, settings)
+        rate_err = _check_rate("book", user.tg_user_id, 8, 600)
+        if rate_err is not None:
+            return rate_err
         slug = request.match_info["slug"]
         master = await repo.get_master_by_slug(slug)
-        if master is None or master.is_archived:
+        if master is None or master.is_archived or master.is_banned:
             return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
         if not master.is_accepting_bookings:
             return _json_error(
@@ -1673,8 +1870,16 @@ def create_web_app(
                 code="MASTER_LIMIT_REACHED",
             )
 
-        phone = str(body.get("phone") or "").strip()[:30]
-        comment = str(body.get("comment") or "").strip()[:300]
+        phone = sanitize_text(str(body.get("phone") or ""), max_len=30)
+        comment = sanitize_text(str(body.get("comment") or ""), max_len=300, multiline=True)
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=master.id,
+            source="booking_comment",
+            fields=[("Комментарий к записи", comment, False)],
+        )
+        if mod_err is not None:
+            return mod_err
         client, _ = await repo.get_or_create_client_by_tg(
             master.id,
             tg_user_id=user.tg_user_id,
@@ -1829,6 +2034,9 @@ def create_web_app(
 
     async def api_client_review(request: web.Request) -> web.Response:
         user = resolve_request_user(request, settings)
+        rate_err = _check_rate("review", user.tg_user_id, 8, 600)
+        if rate_err is not None:
+            return rate_err
         appt_id = int(request.match_info["id"])
         detail = await repo.get_appointment_detail(appt_id)
         if detail is None or detail.client_tg_user_id != user.tg_user_id:
@@ -1843,7 +2051,15 @@ def create_web_app(
             rating = 0
         if not (1 <= rating <= 5):
             return _json_error("Оценка должна быть от 1 до 5")
-        comment = str(body.get("comment") or "").strip()[:500]
+        comment = sanitize_text(str(body.get("comment") or ""), max_len=500, multiline=True)
+        mod_err = await _moderate_or_error(
+            user.tg_user_id,
+            master_id=detail.appointment.master_id,
+            source="review",
+            fields=[("Текст отзыва", comment, False)],
+        )
+        if mod_err is not None:
+            return mod_err
         try:
             rev = await repo.create_review(
                 master_id=detail.appointment.master_id,
@@ -1947,6 +2163,216 @@ def create_web_app(
             }
         )
 
+    async def api_public_report(request: web.Request) -> web.Response:
+        user = resolve_request_user(request, settings)
+        rate_err = _check_rate("report", user.tg_user_id, 5, 1800)
+        if rate_err is not None:
+            return rate_err
+        body = await _parse_json(request)
+        target_type = str(body.get("target_type") or "").strip().lower()
+        if target_type not in ("master", "review"):
+            return _json_error("Некорректный тип жалобы")
+        try:
+            target_id = int(body.get("target_id") or 0)
+        except (TypeError, ValueError):
+            return _json_error("Некорректный идентификатор объекта")
+        reason = str(body.get("reason") or "").strip().lower()
+        if reason not in REPORT_REASONS:
+            return _json_error("Выберите причину жалобы")
+        details = sanitize_text(str(body.get("details") or ""), max_len=300, multiline=True)
+        if details:
+            mod_err = await _moderate_or_error(
+                user.tg_user_id,
+                master_id=None,
+                source="report_details",
+                fields=[("Комментарий к жалобе", details, False)],
+            )
+            if mod_err is not None:
+                return mod_err
+
+        master_id: int | None = None
+        target_label = ""
+        if target_type == "master":
+            target_master = await repo.get_master_by_id(target_id)
+            if target_master is None or target_master.is_archived:
+                return _json_error("Профиль не найден", status=404, code="NOT_FOUND")
+            if target_master.tg_user_id == user.tg_user_id:
+                return _json_error("Нельзя пожаловаться на собственный профиль", status=400, code="SELF_REPORT")
+            master_id = target_master.id
+            target_label = f"профиль {target_master.display_name} (/{target_master.slug})"
+        else:
+            rv = await repo.get_review_by_id(target_id)
+            if rv is None:
+                return _json_error("Отзыв не найден", status=404, code="NOT_FOUND")
+            master_id = rv.master_id
+            target_label = f"отзыв #{rv.id} ({rv.rating}/5)"
+
+        ok, err_msg, report_id = await repo.create_report(
+            reporter_tg_user_id=user.tg_user_id,
+            target_type=target_type,
+            target_id=target_id,
+            master_id=master_id,
+            reason=reason,
+            details=details,
+        )
+        if not ok:
+            return _json_error(err_msg, status=409, code="REPORT_EXISTS")
+
+        if bot is not None and settings.admin_ids:
+            reason_label = REPORT_REASONS.get(reason, reason)
+            msg_text = (
+                f"🚩 <b>Новая жалоба #{report_id}</b>\n\n"
+                f"Объект: {esc(target_label)}\n"
+                f"Причина: {esc(reason_label)}\n"
+                + (f"Комментарий: {esc(details)}\n" if details else "")
+                + f"\nОт пользователя: <code>{user.tg_user_id}</code>"
+            )
+            for admin_id in settings.admin_ids:
+                await safe_send_message(bot, admin_id, msg_text)
+
+        return web.json_response(
+            {"ok": True, "report_id": report_id, "message": "Жалоба отправлена на проверку"},
+            status=201,
+        )
+
+    async def api_admin_ban_master(request: web.Request) -> web.Response:
+        err = _require_admin_api(request)
+        if err is not None:
+            return err
+        try:
+            master_id = int(request.match_info["id"])
+        except ValueError:
+            return _json_error("Некорректный ID мастера", status=400, code="BAD_REQUEST")
+        body = await _parse_json(request)
+        banned = bool(body.get("banned", True))
+        reason = sanitize_text(str(body.get("reason") or ""), max_len=240)
+        if banned and not reason:
+            reason = "Нарушение правил платформы"
+        updated = await repo.set_master_ban(master_id, banned=banned, reason=reason)
+        if updated is None:
+            return _json_error("Мастер не найден", status=404, code="NOT_FOUND")
+        await repo.log_moderation_event(
+            updated.tg_user_id,
+            master_id=updated.id,
+            source="admin_dashboard",
+            field_name="account",
+            category="admin_ban" if banned else "admin_unban",
+            snippet=reason if banned else "Разблокировка профиля",
+            action="banned" if banned else "unbanned",
+        )
+        if bot is not None:
+            if banned:
+                await safe_send_message(
+                    bot,
+                    updated.tg_user_id,
+                    f"⛔ <b>Ваш профиль специалиста в Ритм ограничен модерацией.</b>\nПричина: {esc(reason)}",
+                )
+            else:
+                await safe_send_message(
+                    bot,
+                    updated.tg_user_id,
+                    "✅ <b>Ограничение с вашего профиля специалиста в Ритм снято.</b> Профиль снова доступен клиентам.",
+                )
+        return web.json_response({"master": _serialize_master(updated), "banned": banned})
+
+    async def api_admin_resolve_report(request: web.Request) -> web.Response:
+        err = _require_admin_api(request)
+        if err is not None:
+            return err
+        try:
+            report_id = int(request.match_info["id"])
+        except ValueError:
+            return _json_error("Некорректный ID жалобы", status=400, code="BAD_REQUEST")
+        report = await repo.get_report(report_id)
+        if report is None:
+            return _json_error("Жалоба не найдена", status=404, code="NOT_FOUND")
+        body = await _parse_json(request)
+        status = str(body.get("status") or "resolved").strip().lower()
+        if status not in ("resolved", "dismissed"):
+            return _json_error("Некорректный статус")
+        ban_master = bool(body.get("ban_master"))
+        delete_review = bool(body.get("delete_review"))
+        ban_reason = sanitize_text(str(body.get("ban_reason") or "Нарушение правил платформы"), max_len=240)
+
+        review_deleted = False
+        if delete_review and report["target_type"] == "review":
+            review_deleted = await repo.delete_review(int(report["target_id"]))
+            if review_deleted:
+                await repo.log_moderation_event(
+                    int(report["reporter_tg_user_id"]),
+                    master_id=report["master_id"],
+                    source="admin_dashboard",
+                    field_name="review",
+                    category="review_deleted",
+                    snippet=str(report.get("review_comment") or "")[:120],
+                    action="deleted",
+                )
+
+        master_banned = False
+        if ban_master and report["master_id"] is not None:
+            banned_master = await repo.set_master_ban(int(report["master_id"]), banned=True, reason=ban_reason)
+            if banned_master is not None:
+                master_banned = True
+                await repo.log_moderation_event(
+                    banned_master.tg_user_id,
+                    master_id=banned_master.id,
+                    source="admin_dashboard",
+                    field_name="account",
+                    category="admin_ban",
+                    snippet=ban_reason,
+                    action="banned",
+                )
+                if bot is not None:
+                    await safe_send_message(
+                        bot,
+                        banned_master.tg_user_id,
+                        f"⛔ <b>Ваш профиль специалиста в Ритм ограничен модерацией.</b>\nПричина: {esc(ban_reason)}",
+                    )
+
+        await repo.resolve_report(report_id, status=status, resolved_by="admin_dashboard")
+        await repo.log_moderation_event(
+            int(report["reporter_tg_user_id"]),
+            master_id=report["master_id"],
+            source="admin_dashboard",
+            field_name="report",
+            category="report_resolved" if status == "resolved" else "report_dismissed",
+            snippet=f"Жалоба #{report_id} ({report['reason']})",
+            action=status,
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "report_id": report_id,
+                "status": status,
+                "review_deleted": review_deleted,
+                "master_banned": master_banned,
+            }
+        )
+
+    async def api_admin_delete_review(request: web.Request) -> web.Response:
+        err = _require_admin_api(request)
+        if err is not None:
+            return err
+        try:
+            review_id = int(request.match_info["id"])
+        except ValueError:
+            return _json_error("Некорректный ID отзыва", status=400, code="BAD_REQUEST")
+        rv = await repo.get_review_by_id(review_id)
+        if rv is None:
+            return _json_error("Отзыв не найден", status=404, code="NOT_FOUND")
+        deleted = await repo.delete_review(review_id)
+        if deleted:
+            await repo.log_moderation_event(
+                0,
+                master_id=rv.master_id,
+                source="admin_dashboard",
+                field_name="review",
+                category="review_deleted",
+                snippet=rv.comment[:120],
+                action="deleted",
+            )
+        return web.json_response({"deleted": deleted, "review_id": review_id})
+
     # Register routes
     app.router.add_get("/", index_page)
     app.router.add_get("/favicon.ico", favicon_empty)
@@ -2008,6 +2434,7 @@ def create_web_app(
     app.router.add_get("/api/public/master/{slug}/dates", api_public_dates)
     app.router.add_get("/api/public/master/{slug}/slots", api_public_slots)
     app.router.add_post("/api/public/master/{slug}/book", api_public_book)
+    app.router.add_post("/api/public/report", api_public_report)
 
     app.router.add_get("/api/client/bookings", api_client_bookings)
     app.router.add_post("/api/client/bookings/{id}/reschedule", api_client_reschedule)
@@ -2015,5 +2442,8 @@ def create_web_app(
     app.router.add_post("/api/client/bookings/{id}/cancel", api_client_cancel)
     app.router.add_get("/api/admin/overview", api_admin_overview)
     app.router.add_post("/api/admin/masters/{id}/grant-pro", api_admin_grant_pro)
+    app.router.add_post("/api/admin/masters/{id}/ban", api_admin_ban_master)
+    app.router.add_post("/api/admin/reports/{id}/resolve", api_admin_resolve_report)
+    app.router.add_delete("/api/admin/reviews/{id}", api_admin_delete_review)
 
     return app

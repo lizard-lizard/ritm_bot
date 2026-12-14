@@ -16,6 +16,7 @@ from bot.keyboards.callbacks import NavCB
 from bot.keyboards.common_kb import cancel_fsm_kb
 from bot.keyboards.master_kb import master_settings_kb, timezone_picker_kb
 from bot.services.freemium import PlanGuard
+from bot.services.moderation import check_text, sanitize_text
 from bot.services.notifications import esc, safe_edit_text
 from bot.services.qr_service import render_qr_png
 from bot.states.forms import ProfileEditFSM
@@ -194,15 +195,28 @@ async def cb_ask_name(callback: CallbackQuery, state: FSMContext) -> None:
 @router.message(ProfileEditFSM.display_name)
 async def msg_save_name(message: Message, state: FSMContext, repo: CRMRepository) -> None:
     assert message.from_user is not None
-    val = (message.text or "").strip()
+    master = await repo.get_master_by_tg_id(message.from_user.id)
+    if master is None:
+        return
+    if master.is_banned:
+        await state.clear()
+        await message.answer("⛔ Ваш профиль специалиста ограничен модерацией.")
+        return
+    val = sanitize_text(message.text, max_len=60)
     if len(val) < 2 or len(val) > 60:
         await message.answer("Имя должно быть от 2 до 60 символов:")
         return
-    master = await repo.get_master_by_tg_id(message.from_user.id)
-    if master:
-        updated = await repo.update_master_profile(master.id, display_name=val)
-        await state.clear()
-        await message.answer("✅ Имя обновлено.", reply_markup=master_settings_kb(updated))
+    mod = check_text(val, field_label="Имя мастера", allow_links=False)
+    if not mod.allowed:
+        await repo.log_moderation_event(
+            message.from_user.id, master_id=master.id, source="bot_profile", field_name="Имя мастера",
+            category=mod.category, snippet=mod.matched,
+        )
+        await message.answer(f"⚠️ {esc(mod.reason)}. Попробуйте ещё раз:")
+        return
+    updated = await repo.update_master_profile(master.id, display_name=val)
+    await state.clear()
+    await message.answer("✅ Имя обновлено.", reply_markup=master_settings_kb(updated))
 
 
 @router.callback_query(NavCB.filter(F.action == "set_title"))
@@ -220,15 +234,28 @@ async def cb_ask_title(callback: CallbackQuery, state: FSMContext) -> None:
 @router.message(ProfileEditFSM.business_title)
 async def msg_save_title(message: Message, state: FSMContext, repo: CRMRepository) -> None:
     assert message.from_user is not None
-    val = (message.text or "").strip()
+    master = await repo.get_master_by_tg_id(message.from_user.id)
+    if master is None:
+        return
+    if master.is_banned:
+        await state.clear()
+        await message.answer("⛔ Ваш профиль специалиста ограничен модерацией.")
+        return
+    val = sanitize_text(message.text, max_len=80)
     if len(val) < 2 or len(val) > 80:
         await message.answer("Специализация должна быть от 2 до 80 символов:")
         return
-    master = await repo.get_master_by_tg_id(message.from_user.id)
-    if master:
-        updated = await repo.update_master_profile(master.id, business_title=val)
-        await state.clear()
-        await message.answer("✅ Специализация обновлена.", reply_markup=master_settings_kb(updated))
+    mod = check_text(val, field_label="Специализация", allow_links=False)
+    if not mod.allowed:
+        await repo.log_moderation_event(
+            message.from_user.id, master_id=master.id, source="bot_profile", field_name="Специализация",
+            category=mod.category, snippet=mod.matched,
+        )
+        await message.answer(f"⚠️ {esc(mod.reason)}. Попробуйте ещё раз:")
+        return
+    updated = await repo.update_master_profile(master.id, business_title=val)
+    await state.clear()
+    await message.answer("✅ Специализация обновлена.", reply_markup=master_settings_kb(updated))
 
 
 @router.callback_query(NavCB.filter(F.action == "set_bio"))
@@ -246,9 +273,22 @@ async def cb_ask_bio(callback: CallbackQuery, state: FSMContext) -> None:
 @router.message(ProfileEditFSM.bio)
 async def msg_save_bio(message: Message, state: FSMContext, repo: CRMRepository) -> None:
     assert message.from_user is not None
-    val = (message.text or "").strip()[:400]
     master = await repo.get_master_by_tg_id(message.from_user.id)
-    if master:
-        updated = await repo.update_master_profile(master.id, bio=val)
+    if master is None:
+        return
+    if master.is_banned:
         await state.clear()
-        await message.answer("✅ Описание обновлено.", reply_markup=master_settings_kb(updated))
+        await message.answer("⛔ Ваш профиль специалиста ограничен модерацией.")
+        return
+    val = sanitize_text(message.text, max_len=400, multiline=True)
+    mod = check_text(val, field_label="Описание", allow_links=True)
+    if not mod.allowed:
+        await repo.log_moderation_event(
+            message.from_user.id, master_id=master.id, source="bot_profile", field_name="Описание",
+            category=mod.category, snippet=mod.matched,
+        )
+        await message.answer(f"⚠️ {esc(mod.reason)}. Попробуйте ещё раз:")
+        return
+    updated = await repo.update_master_profile(master.id, bio=val)
+    await state.clear()
+    await message.answer("✅ Описание обновлено.", reply_markup=master_settings_kb(updated))
